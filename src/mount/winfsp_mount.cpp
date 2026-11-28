@@ -12,13 +12,23 @@
 using namespace titanbtrfs;
 
 namespace {
-std::atomic<bool> g_Running{true};
-WinFspMountSession g_Session;
+std::atomic<bool> g_StopRequested{false};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_StopRequested.store(true, std::memory_order_relaxed);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
 
 void SigHandler(int) {
-    std::cout << "\n[TitanBtrfs Mount] Stop signal received. Unmounting volume cleanly...\n";
-    g_Running = false;
-    g_Session.unmount();
+    g_StopRequested.store(true, std::memory_order_relaxed);
 }
 } // namespace
 
@@ -126,24 +136,27 @@ int main(int argc, char* argv[]) {
         std::wstring wDrive(driveLetter.begin(), driveLetter.end());
         std::cout << "[*] Mounting Btrfs subvolume (ID " << subvolId << ") on drive " << driveLetter << "...\n";
 
-        if (!g_Session.mount(fs, wDrive, volumeLabel, subvolId)) {
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+        std::signal(SIGINT, SigHandler);
+        std::signal(SIGTERM, SigHandler);
+
+        WinFspMountSession session;
+        if (!session.mount(fs, wDrive, volumeLabel, subvolId)) {
             std::cerr << "[-] Error: WinFsp mount session failed to start.\n";
             return 1;
         }
-
-        std::signal(SIGINT, SigHandler);
-        std::signal(SIGTERM, SigHandler);
 
         std::cout << "[+] Volume is mounted and active in Windows Explorer!\n";
         std::cout << "    Drive Letter:  " << driveLetter << "\\\n";
         std::cout << "    Press Ctrl+C to unmount cleanly and exit.\n";
 
-        while (g_Running && g_Session.isMounted()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        while (!g_StopRequested.load(std::memory_order_relaxed) && session.isMounted()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
 
-        if (g_Session.isMounted()) {
-            g_Session.unmount();
+        std::cout << "\n[TitanBtrfs Mount] Stop requested. Unmounting volume cleanly...\n";
+        if (session.isMounted()) {
+            session.unmount();
         }
         return 0;
 

@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <winternl.h>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <memory>
@@ -13,12 +14,13 @@
 #include <iostream>
 #include <cstring>
 #include <cstdint>
+#include <mutex>
 #include "titanbtrfs/btrfs.hpp"
 
 namespace titanbtrfs {
 
 // ============================================================================
-// NTSTATUS Codes
+// NTSTATUS Codes & WinFsp Constants
 // ============================================================================
 
 #ifndef STATUS_SUCCESS
@@ -33,8 +35,20 @@ namespace titanbtrfs {
 #define STATUS_NOT_A_DIRECTORY           ((NTSTATUS)0xC0000103L)
 #define STATUS_DIRECTORY_NOT_EMPTY       ((NTSTATUS)0xC0000101L)
 #endif
+#ifndef STATUS_OBJECT_PATH_NOT_FOUND
+#define STATUS_OBJECT_PATH_NOT_FOUND     ((NTSTATUS)0xC000003AL)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER         ((NTSTATUS)0xC000000DL)
+#endif
 
-#pragma pack(push, 1)
+#ifndef FSP_FSCTL_DISK_DEVICE_NAME
+#define FSP_FSCTL_DISK_DEVICE_NAME       "WinFsp.Disk"
+#endif
+
+// ============================================================================
+// Canonical WinFsp 2.1 Binary ABI Structures (Natural Alignment)
+// ============================================================================
 
 struct FSP_FSCTL_VOLUME_INFO {
     UINT64 TotalSize;
@@ -42,6 +56,7 @@ struct FSP_FSCTL_VOLUME_INFO {
     UINT16 VolumeLabelLength;
     WCHAR  VolumeLabel[32];
 };
+static_assert(sizeof(FSP_FSCTL_VOLUME_INFO) == 88, "FSP_FSCTL_VOLUME_INFO must be exactly 88 bytes");
 
 struct FSP_FSCTL_FILE_INFO {
     UINT32 FileAttributes;
@@ -56,6 +71,7 @@ struct FSP_FSCTL_FILE_INFO {
     UINT32 HardLinks;
     UINT32 EaSize;
 };
+static_assert(sizeof(FSP_FSCTL_FILE_INFO) == 72, "FSP_FSCTL_FILE_INFO must be exactly 72 bytes");
 
 struct FSP_FSCTL_DIR_INFO {
     UINT16 Size;
@@ -66,6 +82,8 @@ struct FSP_FSCTL_DIR_INFO {
     };
     WCHAR  FileNameBuf[1];
 };
+static_assert(offsetof(FSP_FSCTL_DIR_INFO, FileInfo) == 8 && offsetof(FSP_FSCTL_DIR_INFO, FileNameBuf) == 104,
+    "FSP_FSCTL_DIR_INFO must match WinFsp 2.1 ABI");
 
 struct FSP_FSCTL_VOLUME_PARAMS {
     UINT16 Version;
@@ -79,18 +97,29 @@ struct FSP_FSCTL_VOLUME_PARAMS {
     UINT32 IrpCapacity;
     UINT32 FileInfoTimeout;
     UINT32 Flags;
+    WCHAR  Prefix[192];
     WCHAR  FileSystemName[16];
-    UINT8  Reserved[432];
+    UINT32 AdditionalFlags;
+    UINT32 VolumeInfoTimeout;
+    UINT32 DirInfoTimeout;
+    UINT32 SecurityTimeout;
+    UINT32 StreamInfoTimeout;
+    UINT32 EaTimeout;
+    UINT32 FsextControlCode;
+    UINT32 Reserved32[1];
+    UINT64 Reserved64[2];
 };
-static_assert(sizeof(FSP_FSCTL_VOLUME_PARAMS) == 504, "FSP_FSCTL_VOLUME_PARAMS must be exactly 504 bytes");
-
-#pragma pack(pop)
+static_assert(offsetof(FSP_FSCTL_VOLUME_PARAMS, FileSystemName) == 424 && sizeof(FSP_FSCTL_VOLUME_PARAMS) == 504,
+    "FSP_FSCTL_VOLUME_PARAMS must match WinFsp 2.1 ABI");
 
 struct _FSP_FILE_SYSTEM {
-    PVOID UserContext;
+    UINT16 Version;
+    PVOID  UserContext;
 };
 typedef struct _FSP_FILE_SYSTEM FSP_FILE_SYSTEM;
+static_assert(offsetof(_FSP_FILE_SYSTEM, UserContext) == 8, "_FSP_FILE_SYSTEM::UserContext must be at offset 8");
 
+// Full 64-pointer WinFsp 2.1 FSP_FILE_SYSTEM_INTERFACE in exact canonical slot order
 struct FSP_FILE_SYSTEM_INTERFACE {
     NTSTATUS (*GetVolumeInfo)(FSP_FILE_SYSTEM *FileSystem, FSP_FSCTL_VOLUME_INFO *VolumeInfo);
     NTSTATUS (*SetVolumeLabel)(FSP_FILE_SYSTEM *FileSystem, PWSTR VolumeLabel, FSP_FSCTL_VOLUME_INFO *VolumeInfo);
@@ -98,25 +127,37 @@ struct FSP_FILE_SYSTEM_INTERFACE {
     NTSTATUS (*Create)(FSP_FILE_SYSTEM *FileSystem, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, UINT32 FileAttributes, PSECURITY_DESCRIPTOR SecurityDescriptor, UINT64 AllocationSize, PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*Open)(FSP_FILE_SYSTEM *FileSystem, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*Overwrite)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT32 FileAttributes, BOOLEAN ReplaceFileAttributes, UINT64 AllocationSize, FSP_FSCTL_FILE_INFO *FileInfo);
-    VOID (*Cleanup)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, ULONG Flags);
-    VOID (*Close)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext);
+    VOID     (*Cleanup)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, ULONG Flags);
+    VOID     (*Close)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext);
     NTSTATUS (*Read)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID Buffer, UINT64 Offset, ULONG Length, PULONG PBytesTransferred);
     NTSTATUS (*Write)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID Buffer, UINT64 Offset, ULONG Length, BOOLEAN WriteToEndOfFile, BOOLEAN ConstrainedIo, PULONG PBytesTransferred, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*Flush)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*GetFileInfo)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*SetBasicInfo)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT32 FileAttributes, UINT64 CreationTime, UINT64 LastAccessTime, UINT64 LastWriteTime, UINT64 ChangeTime, FSP_FSCTL_FILE_INFO *FileInfo);
     NTSTATUS (*SetFileSize)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT64 NewSize, BOOLEAN SetAllocationSize, FSP_FSCTL_FILE_INFO *FileInfo);
-    NTSTATUS (*CanReplace)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID TargetContext);
+    NTSTATUS (*CanDelete)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName);
     NTSTATUS (*Rename)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, PWSTR NewFileName, BOOLEAN ReplaceIfExists);
     NTSTATUS (*GetSecurity)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PSECURITY_DESCRIPTOR SecurityDescriptor, SIZE_T *PSecurityDescriptorSize);
     NTSTATUS (*SetSecurity)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, SECURITY_INFORMATION SecurityInformation, PSECURITY_DESCRIPTOR ModificationDescriptor);
     NTSTATUS (*ReadDirectory)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR Pattern, PWSTR Marker, PVOID Buffer, ULONG Length, PULONG PBytesTransferred);
     NTSTATUS (*ResolveReparsePoints)(FSP_FILE_SYSTEM *FileSystem, PWSTR FileName, UINT32 ReparsePointIndex, BOOLEAN ResolveLastPathComponent, PIO_STATUS_BLOCK PIoStatus, PVOID Buffer, PSIZE_T PSize);
-    NTSTATUS (*GetReparsePointByName)(FSP_FILE_SYSTEM *FileSystem, PWSTR FileName, BOOLEAN IsDirectory, PVOID Buffer, PSIZE_T PSize);
+    NTSTATUS (*GetReparsePoint)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, PVOID Buffer, PSIZE_T PSize);
+    NTSTATUS (*SetReparsePoint)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, PVOID Buffer, SIZE_T Size);
+    NTSTATUS (*DeleteReparsePoint)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, PVOID Buffer, SIZE_T Size);
+    NTSTATUS (*GetStreamInfo)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID Buffer, ULONG Length, PULONG PBytesTransferred);
     NTSTATUS (*GetDirInfoByName)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, FSP_FSCTL_DIR_INFO *DirInfo);
     NTSTATUS (*Control)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT32 ControlCode, PVOID InputBuffer, ULONG InputBufferLength, PVOID OutputBuffer, ULONG OutputBufferLength, PULONG PBytesTransferred);
     NTSTATUS (*SetDelete)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PWSTR FileName, BOOLEAN DeleteFile);
+    NTSTATUS (*CreateEx)(FSP_FILE_SYSTEM *FileSystem, PWSTR FileName, UINT32 CreateOptions, UINT32 GrantedAccess, UINT32 FileAttributes, PSECURITY_DESCRIPTOR SecurityDescriptor, UINT64 AllocationSize, PVOID ExtraBuffer, ULONG ExtraLength, BOOLEAN ExtraBufferIsReparsePoint, PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo);
+    NTSTATUS (*OverwriteEx)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, UINT32 FileAttributes, BOOLEAN ReplaceFileAttributes, UINT64 AllocationSize, PVOID Ea, ULONG EaLength, FSP_FSCTL_FILE_INFO *FileInfo);
+    NTSTATUS (*GetEa)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID Ea, ULONG EaLength, PULONG PBytesTransferred);
+    NTSTATUS (*SetEa)(FSP_FILE_SYSTEM *FileSystem, PVOID FileContext, PVOID Ea, ULONG EaLength, FSP_FSCTL_FILE_INFO *FileInfo);
+    NTSTATUS (*Obsolete0)(VOID);
+    VOID     (*DispatcherStopped)(FSP_FILE_SYSTEM *FileSystem, BOOLEAN Normally);
+    NTSTATUS (*Reserved[31])();
 };
+static_assert(sizeof(FSP_FILE_SYSTEM_INTERFACE) == 64 * sizeof(void*),
+    "FSP_FILE_SYSTEM_INTERFACE must be exactly 64 function pointers");
 
 // ============================================================================
 // Dynamic WinFsp API Loader
@@ -154,8 +195,8 @@ public:
         return fnSetMountPoint_(FileSystem, MountPoint);
     }
 
-    VOID DeleteMountPoint(FSP_FILE_SYSTEM* FileSystem, PWSTR MountPoint) {
-        if (fnDeleteMountPoint_) fnDeleteMountPoint_(FileSystem, MountPoint);
+    VOID RemoveMountPoint(FSP_FILE_SYSTEM* FileSystem) {
+        if (fnRemoveMountPoint_) fnRemoveMountPoint_(FileSystem);
     }
 
     BOOLEAN AddDirInfo(FSP_FSCTL_DIR_INFO* DirInfo, PVOID Buffer, ULONG Length, PULONG PBytesTransferred) {
@@ -170,7 +211,7 @@ private:
     NTSTATUS (*fnStartDispatcher_)(FSP_FILE_SYSTEM*, ULONG){nullptr};
     VOID (*fnStopDispatcher_)(FSP_FILE_SYSTEM*){nullptr};
     NTSTATUS (*fnSetMountPoint_)(FSP_FILE_SYSTEM*, PWSTR){nullptr};
-    VOID (*fnDeleteMountPoint_)(FSP_FILE_SYSTEM*, PWSTR){nullptr};
+    VOID (*fnRemoveMountPoint_)(FSP_FILE_SYSTEM*){nullptr};
     BOOLEAN (*fnAddDirInfo_)(FSP_FSCTL_DIR_INFO*, PVOID, ULONG, PULONG){nullptr};
 
     WinFspApi() {
@@ -184,20 +225,54 @@ private:
         }
     }
 
+    static std::wstring readRegString(HKEY hKey, LPCWSTR valueName) {
+        WCHAR buf[MAX_PATH]{};
+        DWORD type = 0;
+        DWORD size = sizeof(buf) - sizeof(WCHAR);
+        if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            buf[MAX_PATH - 1] = L'\0';
+            return std::wstring(buf);
+        }
+        return L"";
+    }
+
+    static std::wstring joinPath(const std::wstring& dir, const std::wstring& suffix) {
+        if (dir.empty()) return suffix;
+        if (dir.back() == L'\\' || dir.back() == L'/') return dir + suffix;
+        return dir + L"\\" + suffix;
+    }
+
     void loadDll() {
         hModule_ = LoadLibraryW(L"winfsp-x64.dll");
         if (!hModule_) {
-            HKEY hKey;
-            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinFsp", 0, KEY_READ, &hKey) == ERROR_SUCCESS ||
-                RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\WinFsp", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-                WCHAR installDir[MAX_PATH];
-                DWORD dirSize = sizeof(installDir);
-                if (RegQueryValueExW(hKey, L"InstallDir", nullptr, nullptr, reinterpret_cast<LPBYTE>(installDir), &dirSize) == ERROR_SUCCESS) {
-                    std::wstring fullPath = std::wstring(installDir) + L"bin\\winfsp-x64.dll";
-                    hModule_ = LoadLibraryW(fullPath.c_str());
+            const REGSAM accessModes[] = { KEY_READ | KEY_WOW64_32KEY, KEY_READ };
+            for (REGSAM sam : accessModes) {
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinFsp", 0, sam, &hKey) == ERROR_SUCCESS) {
+                    std::wstring installDir = readRegString(hKey, L"InstallDir");
+                    if (!installDir.empty()) {
+                        hModule_ = LoadLibraryW(joinPath(installDir, L"bin\\winfsp-x64.dll").c_str());
+                    }
+                    if (!hModule_) {
+                        std::wstring sxsDir = readRegString(hKey, L"SxsDir");
+                        if (!sxsDir.empty()) {
+                            hModule_ = LoadLibraryW(joinPath(sxsDir, L"winfsp-x64.dll").c_str());
+                            if (!hModule_) {
+                                hModule_ = LoadLibraryW(joinPath(sxsDir, L"bin\\winfsp-x64.dll").c_str());
+                            }
+                        }
+                    }
+                    RegCloseKey(hKey);
+                    if (hModule_) break;
                 }
-                RegCloseKey(hKey);
             }
+        }
+        if (!hModule_) {
+            hModule_ = LoadLibraryW(L"C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll");
+        }
+        if (!hModule_) {
+            hModule_ = LoadLibraryW(L"C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll");
         }
 
         if (hModule_) {
@@ -206,8 +281,21 @@ private:
             fnStartDispatcher_ = reinterpret_cast<decltype(fnStartDispatcher_)>(GetProcAddress(hModule_, "FspFileSystemStartDispatcher"));
             fnStopDispatcher_ = reinterpret_cast<decltype(fnStopDispatcher_)>(GetProcAddress(hModule_, "FspFileSystemStopDispatcher"));
             fnSetMountPoint_ = reinterpret_cast<decltype(fnSetMountPoint_)>(GetProcAddress(hModule_, "FspFileSystemSetMountPoint"));
-            fnDeleteMountPoint_ = reinterpret_cast<decltype(fnDeleteMountPoint_)>(GetProcAddress(hModule_, "FspFileSystemDeleteMountPoint"));
+            fnRemoveMountPoint_ = reinterpret_cast<decltype(fnRemoveMountPoint_)>(GetProcAddress(hModule_, "FspFileSystemRemoveMountPoint"));
             fnAddDirInfo_ = reinterpret_cast<decltype(fnAddDirInfo_)>(GetProcAddress(hModule_, "FspFileSystemAddDirInfo"));
+
+            if (!fnCreate_ || !fnDelete_ || !fnStartDispatcher_ || !fnStopDispatcher_ ||
+                !fnSetMountPoint_ || !fnRemoveMountPoint_ || !fnAddDirInfo_) {
+                FreeLibrary(hModule_);
+                hModule_ = nullptr;
+                fnCreate_ = nullptr;
+                fnDelete_ = nullptr;
+                fnStartDispatcher_ = nullptr;
+                fnStopDispatcher_ = nullptr;
+                fnSetMountPoint_ = nullptr;
+                fnRemoveMountPoint_ = nullptr;
+                fnAddDirInfo_ = nullptr;
+            }
         }
     }
 };
@@ -217,9 +305,20 @@ private:
 // ============================================================================
 
 struct BtrfsFileContext {
+    mutable std::mutex ctxMutex;
     std::string path;
     bool isDirectory{false};
     bool deleteOnClose{false};
+
+    std::string getPath() const {
+        std::lock_guard<std::mutex> lock(ctxMutex);
+        return path;
+    }
+
+    void setPath(const std::string& p) {
+        std::lock_guard<std::mutex> lock(ctxMutex);
+        path = p;
+    }
 };
 
 class WinFspMountSession {
@@ -227,6 +326,7 @@ private:
     std::shared_ptr<BtrfsFileSystem> fs_;
     std::wstring driveLetter_;
     std::wstring volumeLabel_;
+    mutable std::mutex sessionMutex_;
     uint64_t subvolId_{BTRFS_FS_TREE_OBJECTID};
     FSP_FILE_SYSTEM* fspFs_{nullptr};
     FSP_FILE_SYSTEM_INTERFACE interface_{};
@@ -236,6 +336,12 @@ public:
     WinFspMountSession() = default;
     ~WinFspMountSession() {
         unmount();
+    }
+
+    void setFileSystemForTesting(std::shared_ptr<BtrfsFileSystem> fs, const std::wstring& label = L"Btrfs") {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
+        fs_ = std::move(fs);
+        volumeLabel_ = label;
     }
 
     bool mount(std::shared_ptr<BtrfsFileSystem> fs, const std::wstring& driveLetter,
@@ -248,10 +354,13 @@ public:
             return false;
         }
 
-        fs_ = fs;
-        driveLetter_ = driveLetter;
-        volumeLabel_ = volumeLabel;
-        subvolId_ = subvolId;
+        {
+            std::lock_guard<std::mutex> lock(sessionMutex_);
+            fs_ = fs;
+            driveLetter_ = driveLetter;
+            volumeLabel_ = volumeLabel;
+            subvolId_ = subvolId;
+        }
         fs_->setCurrentSubvolume(subvolId_);
 
         initInterface();
@@ -262,12 +371,13 @@ public:
         params.SectorsPerAllocationUnit = 1;
         params.MaxComponentLength = 255;
         params.VolumeSerialNumber = 0x54495441U; // "TITA"
-        params.Flags = 0;
+        params.Flags = 0x00000006u; // CasePreservedNames | UnicodeOnDisk
 
         const wchar_t* fsName = L"BTRFS";
         std::wcsncpy(params.FileSystemName, fsName, 15);
 
-        NTSTATUS status = fsp.Create(nullptr, &params, &interface_, &fspFs_);
+        wchar_t devicePath[] = L"" FSP_FSCTL_DISK_DEVICE_NAME;
+        NTSTATUS status = fsp.Create(devicePath, &params, &interface_, &fspFs_);
         if (status != STATUS_SUCCESS || !fspFs_) {
             std::cerr << "[TitanBtrfs Mount] FspFileSystemCreate failed with NTSTATUS: 0x"
                       << std::hex << status << "\n";
@@ -290,7 +400,7 @@ public:
         if (status != STATUS_SUCCESS) {
             std::cerr << "[TitanBtrfs Mount] FspFileSystemStartDispatcher failed: 0x"
                       << std::hex << status << "\n";
-            fsp.DeleteMountPoint(fspFs_, const_cast<PWSTR>(driveLetter_.c_str()));
+            fsp.RemoveMountPoint(fspFs_);
             fsp.Delete(fspFs_);
             fspFs_ = nullptr;
             return false;
@@ -307,7 +417,7 @@ public:
         auto& fsp = WinFspApi::Get();
         if (fsp.isAvailable()) {
             fsp.StopDispatcher(fspFs_);
-            fsp.DeleteMountPoint(fspFs_, const_cast<PWSTR>(driveLetter_.c_str()));
+            fsp.RemoveMountPoint(fspFs_);
             fsp.Delete(fspFs_);
         }
 
@@ -318,99 +428,26 @@ public:
 
     [[nodiscard]] bool isMounted() const noexcept { return mounted_; }
 
-private:
-    void initInterface() {
-        std::memset(&interface_, 0, sizeof(interface_));
-        interface_.GetVolumeInfo = CbGetVolumeInfo;
-        interface_.SetVolumeLabel = CbSetVolumeLabel;
-        interface_.GetSecurityByName = CbGetSecurityByName;
-        interface_.Create = CbCreate;
-        interface_.Open = CbOpen;
-        interface_.Overwrite = CbOverwrite;
-        interface_.Cleanup = CbCleanup;
-        interface_.Close = CbClose;
-        interface_.Read = CbRead;
-        interface_.Write = CbWrite;
-        interface_.Flush = CbFlush;
-        interface_.GetFileInfo = CbGetFileInfo;
-        interface_.SetBasicInfo = CbSetBasicInfo;
-        interface_.SetFileSize = CbSetFileSize;
-        interface_.Rename = CbRename;
-        interface_.ReadDirectory = CbReadDirectory;
-        interface_.SetDelete = CbSetDelete;
-    }
-
-    static std::string WStringToString(const std::wstring& wstr) {
-        if (wstr.empty()) return "";
-        int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), nullptr, 0, nullptr, nullptr);
-        std::string str(len, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), str.data(), len, nullptr, nullptr);
-        return str;
-    }
-
-    static std::wstring StringToWString(const std::string& str) {
-        if (str.empty()) return L"";
-        int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
-        std::wstring wstr(len, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), wstr.data(), len);
-        return wstr;
-    }
-
-    static std::string NormalizePath(PWSTR FileName) {
-        std::wstring wpath(FileName ? FileName : L"\\");
-        for (auto& c : wpath) {
-            if (c == L'\\') c = L'/';
-        }
-        std::string path = WStringToString(wpath);
-        if (path.empty() || path[0] != '/') {
-            path = "/" + path;
-        }
-        return path;
-    }
-
-    void populateFileInfo(const std::string& path, FSP_FSCTL_FILE_INFO* FileInfo) {
-        if (!FileInfo) return;
-        std::memset(FileInfo, 0, sizeof(FSP_FSCTL_FILE_INFO));
-
-        BtrfsFileInfo info{};
-        if (path == "/" || !fs_->getFileInfo(path, info)) {
-            FileInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-            FileInfo->AllocationSize = 4096;
-            FileInfo->FileSize = 0;
-            FileInfo->HardLinks = 1;
-            return;
-        }
-
-        if (info.isDirectory) {
-            FileInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
-            FileInfo->AllocationSize = 4096;
-            FileInfo->FileSize = 0;
-        } else {
-            FileInfo->FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-            FileInfo->FileSize = info.size;
-            FileInfo->AllocationSize = (info.size + 4095) & ~4095ULL;
-        }
-
-        uint64_t winTime = (info.mtime + 11644473600ULL) * 10000000ULL;
-        FileInfo->CreationTime = winTime;
-        FileInfo->LastAccessTime = winTime;
-        FileInfo->LastWriteTime = winTime;
-        FileInfo->ChangeTime = winTime;
-        FileInfo->HardLinks = info.nlink ? info.nlink : 1;
-        FileInfo->IndexNumber = info.inodeNumber;
-    }
-
-    // Callbacks
+    // Exposed static callbacks for deterministic unit testing
     static NTSTATUS CbGetVolumeInfo(FSP_FILE_SYSTEM* FileSystem, FSP_FSCTL_VOLUME_INFO* VolumeInfo) {
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
-        if (!session || !session->fs_) return STATUS_ACCESS_DENIED;
+        if (!session || !session->fs_ || !VolumeInfo) return STATUS_ACCESS_DENIED;
 
-        VolumeInfo->TotalSize = session->fs_->getTotalBytes();
-        VolumeInfo->FreeSize = (session->fs_->getTotalBytes() > session->fs_->getBytesUsed())
-            ? (session->fs_->getTotalBytes() - session->fs_->getBytesUsed()) : 0;
+        std::memset(VolumeInfo, 0, sizeof(*VolumeInfo));
+        const uint64_t total = session->fs_->getTotalBytes();
+        const uint64_t used = session->fs_->getBytesUsed();
+        VolumeInfo->TotalSize = total;
+        VolumeInfo->FreeSize = (total > used) ? (total - used) : 0;
 
-        size_t cch = std::min(session->volumeLabel_.size(), size_t(31));
-        std::wcsncpy(VolumeInfo->VolumeLabel, session->volumeLabel_.c_str(), cch);
+        std::wstring labelCopy;
+        {
+            std::lock_guard<std::mutex> lock(session->sessionMutex_);
+            labelCopy = session->volumeLabel_;
+        }
+        size_t cch = std::min(labelCopy.size(), size_t(31));
+        if (cch > 0) {
+            std::memcpy(VolumeInfo->VolumeLabel, labelCopy.c_str(), cch * sizeof(WCHAR));
+        }
         VolumeInfo->VolumeLabel[cch] = 0;
         VolumeInfo->VolumeLabelLength = static_cast<UINT16>(cch * sizeof(WCHAR));
 
@@ -422,6 +459,7 @@ private:
         if (!session) return STATUS_ACCESS_DENIED;
 
         if (VolumeLabel) {
+            std::lock_guard<std::mutex> lock(session->sessionMutex_);
             session->volumeLabel_ = VolumeLabel;
         }
         return CbGetVolumeInfo(FileSystem, VolumeInfo);
@@ -457,14 +495,17 @@ private:
         std::string path = NormalizePath(FileName);
         bool isDir = (CreateOptions & 0x00000001 /* FILE_DIRECTORY_FILE */) != 0;
 
-        if (isDir) {
-            if (!session->fs_->createDirectory(path)) {
+        BtrfsFileInfo existing{};
+        if (session->fs_->getFileInfo(path, existing)) {
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+
+        bool ok = isDir ? session->fs_->createDirectory(path) : session->fs_->createFile(path);
+        if (!ok) {
+            if (session->fs_->getFileInfo(path, existing)) {
                 return STATUS_OBJECT_NAME_COLLISION;
             }
-        } else {
-            if (!session->fs_->createFile(path)) {
-                return STATUS_OBJECT_NAME_COLLISION;
-            }
+            return STATUS_OBJECT_PATH_NOT_FOUND;
         }
 
         auto* ctx = new BtrfsFileContext();
@@ -504,22 +545,31 @@ private:
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
-        session->fs_->truncateFile(ctx->path, 0);
-        session->populateFileInfo(ctx->path, FileInfo);
+        std::string p = ctx->getPath();
+        session->fs_->truncateFile(p, 0);
+        session->populateFileInfo(p, FileInfo);
         return STATUS_SUCCESS;
     }
 
     static VOID CbCleanup(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PWSTR FileName, ULONG Flags) {
-        (void)FileName; (void)Flags;
+        (void)FileName;
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return;
 
-        if (ctx->deleteOnClose) {
+        bool doDelete = false;
+        std::string p;
+        {
+            std::lock_guard<std::mutex> lock(ctx->ctxMutex);
+            doDelete = ctx->deleteOnClose || ((Flags & 0x01 /* FspCleanupDelete */) != 0);
+            p = ctx->path;
+        }
+
+        if (doDelete) {
             if (ctx->isDirectory) {
-                session->fs_->removeDirectory(ctx->path);
+                session->fs_->removeDirectory(p);
             } else {
-                session->fs_->deleteFile(ctx->path);
+                session->fs_->deleteFile(p);
             }
         }
     }
@@ -531,17 +581,31 @@ private:
     }
 
     static NTSTATUS CbRead(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PVOID Buffer, UINT64 Offset, ULONG Length, PULONG PBytesTransferred) {
+        if (PBytesTransferred) *PBytesTransferred = 0;
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
+        if (ctx->isDirectory) return STATUS_FILE_IS_A_DIRECTORY;
 
-        std::vector<uint8_t> data;
-        size_t bytesRead = 0;
-        if (!session->fs_->readFile(ctx->path, Offset, Length, data, bytesRead)) {
+        std::string p = ctx->getPath();
+        BtrfsFileInfo info{};
+        if (!session->fs_->getFileInfo(p, info)) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (Offset >= info.size) {
             return STATUS_END_OF_FILE;
         }
 
-        if (bytesRead > 0) {
+        std::vector<uint8_t> data;
+        size_t bytesRead = 0;
+        if (!session->fs_->readFile(p, Offset, Length, data, bytesRead)) {
+            return STATUS_ACCESS_DENIED;
+        }
+        if (bytesRead == 0 && Length > 0) {
+            return STATUS_END_OF_FILE;
+        }
+
+        if (bytesRead > 0 && Buffer) {
             std::memcpy(Buffer, data.data(), bytesRead);
         }
 
@@ -550,28 +614,48 @@ private:
     }
 
     static NTSTATUS CbWrite(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PVOID Buffer, UINT64 Offset, ULONG Length, BOOLEAN WriteToEndOfFile, BOOLEAN ConstrainedIo, PULONG PBytesTransferred, FSP_FSCTL_FILE_INFO* FileInfo) {
-        (void)ConstrainedIo;
+        if (PBytesTransferred) *PBytesTransferred = 0;
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
+        if (ctx->isDirectory) return STATUS_FILE_IS_A_DIRECTORY;
 
-        if (WriteToEndOfFile) {
-            BtrfsFileInfo info{};
-            if (session->fs_->getFileInfo(ctx->path, info)) {
-                Offset = info.size;
-            }
+        std::string p = ctx->getPath();
+        BtrfsFileInfo info{};
+        if (!session->fs_->getFileInfo(p, info)) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
-        std::vector<uint8_t> data(Length);
-        std::memcpy(data.data(), Buffer, Length);
+        uint64_t effectiveOffset = Offset;
+        uint64_t effectiveLength = Length;
+
+        if (ConstrainedIo) {
+            if (effectiveOffset >= info.size) {
+                if (PBytesTransferred) *PBytesTransferred = 0;
+                session->populateFileInfo(p, FileInfo);
+                return STATUS_SUCCESS;
+            }
+            effectiveLength = std::min<uint64_t>(effectiveLength, info.size - effectiveOffset);
+        } else if (WriteToEndOfFile) {
+            effectiveOffset = info.size;
+        }
+
+        if (effectiveOffset > UINT64_MAX - effectiveLength) {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        std::vector<uint8_t> data(static_cast<size_t>(effectiveLength));
+        if (effectiveLength > 0 && Buffer) {
+            std::memcpy(data.data(), Buffer, static_cast<size_t>(effectiveLength));
+        }
 
         size_t written = 0;
-        if (!session->fs_->writeFile(ctx->path, Offset, data, written)) {
+        if (!session->fs_->writeFile(p, effectiveOffset, data, written)) {
             return STATUS_ACCESS_DENIED;
         }
 
         if (PBytesTransferred) *PBytesTransferred = static_cast<ULONG>(written);
-        session->populateFileInfo(ctx->path, FileInfo);
+        session->populateFileInfo(p, FileInfo);
         return STATUS_SUCCESS;
     }
 
@@ -580,7 +664,7 @@ private:
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
-        session->populateFileInfo(ctx->path, FileInfo);
+        session->populateFileInfo(ctx->getPath(), FileInfo);
         return STATUS_SUCCESS;
     }
 
@@ -589,7 +673,7 @@ private:
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
-        session->populateFileInfo(ctx->path, FileInfo);
+        session->populateFileInfo(ctx->getPath(), FileInfo);
         return STATUS_SUCCESS;
     }
 
@@ -599,7 +683,7 @@ private:
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
-        session->populateFileInfo(ctx->path, FileInfo);
+        session->populateFileInfo(ctx->getPath(), FileInfo);
         return STATUS_SUCCESS;
     }
 
@@ -609,37 +693,41 @@ private:
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
-        session->fs_->truncateFile(ctx->path, NewSize);
-        session->populateFileInfo(ctx->path, FileInfo);
+        std::string p = ctx->getPath();
+        session->fs_->truncateFile(p, NewSize);
+        session->populateFileInfo(p, FileInfo);
         return STATUS_SUCCESS;
     }
 
     static NTSTATUS CbRename(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PWSTR FileName, PWSTR NewFileName, BOOLEAN ReplaceIfExists) {
-        (void)FileName; (void)ReplaceIfExists;
+        (void)FileName;
         auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
 
+        std::string oldPath = ctx->getPath();
         std::string newPath = NormalizePath(NewFileName);
-        if (session->fs_->renamePath(ctx->path, newPath)) {
-            ctx->path = newPath;
+        if (session->fs_->renamePath(oldPath, newPath, ReplaceIfExists != FALSE)) {
+            ctx->setPath(newPath);
             return STATUS_SUCCESS;
+        }
+        BtrfsFileInfo existing{};
+        if (!ReplaceIfExists && session->fs_->getFileInfo(newPath, existing)) {
+            return STATUS_OBJECT_NAME_COLLISION;
         }
         return STATUS_ACCESS_DENIED;
     }
 
-    static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PWSTR Pattern, PWSTR Marker, PVOID Buffer, ULONG Length, PULONG PBytesTransferred) {
-        (void)Pattern;
-        auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
-        auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
-        if (!session || !ctx || !session->fs_) return STATUS_ACCESS_DENIED;
+    using AddDirInfoFn = BOOLEAN (*)(FSP_FSCTL_DIR_INFO*, PVOID, ULONG, PULONG);
 
-        auto& fsp = WinFspApi::Get();
+    static NTSTATUS ReadDirectoryImpl(WinFspMountSession* session, BtrfsFileContext* ctx,
+                                      PWSTR Marker, PVOID Buffer, ULONG Length,
+                                      PULONG PBytesTransferred, AddDirInfoFn addFn) {
+        if (!session || !ctx || !session->fs_ || !addFn) return STATUS_ACCESS_DENIED;
 
         std::vector<BtrfsDirEntry> entries;
-        session->fs_->listDirectory(ctx->path, entries);
+        session->fs_->listDirectory(ctx->getPath(), entries);
 
-        // Include "." and ".."
         std::vector<BtrfsDirEntry> allEntries;
         allEntries.push_back({".", 0, BTRFS_FT_DIR, 0});
         allEntries.push_back({"..", 0, BTRFS_FT_DIR, 0});
@@ -660,16 +748,22 @@ private:
         }
 
         ULONG totalTransferred = 0;
+        bool reachedEnd = true;
         for (size_t i = startIdx; i < allEntries.size(); ++i) {
             const auto& e = allEntries[i];
             std::wstring wname = StringToWString(e.name);
 
-            UINT16 dirInfoSize = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + (wname.size() * sizeof(WCHAR)));
-            std::vector<uint8_t> dirInfoBuf(dirInfoSize, 0);
+            const size_t nameBytes = wname.size() * sizeof(WCHAR);
+            const size_t recSize = offsetof(FSP_FSCTL_DIR_INFO, FileNameBuf) + nameBytes;
+            if (recSize > UINT16_MAX) continue;
+            const size_t allocSize = (std::max)(sizeof(FSP_FSCTL_DIR_INFO), recSize + sizeof(WCHAR));
+            std::vector<uint8_t> dirInfoBuf(allocSize, 0);
             auto* dirInfo = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(dirInfoBuf.data());
 
-            dirInfo->Size = dirInfoSize;
-            std::memcpy(dirInfo->FileNameBuf, wname.c_str(), (wname.size() + 1) * sizeof(WCHAR));
+            dirInfo->Size = static_cast<UINT16>(recSize);
+            if (nameBytes > 0) {
+                std::memcpy(dirInfo->FileNameBuf, wname.c_str(), nameBytes);
+            }
 
             if (e.fileType == BTRFS_FT_DIR) {
                 dirInfo->FileInfo.FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
@@ -677,26 +771,126 @@ private:
             } else {
                 dirInfo->FileInfo.FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
                 dirInfo->FileInfo.FileSize = e.size;
-                dirInfo->FileInfo.AllocationSize = (e.size + 4095) & ~4095ULL;
+                dirInfo->FileInfo.AllocationSize = (e.size + 4095ULL) & ~4095ULL;
             }
+            dirInfo->FileInfo.IndexNumber = e.inodeNumber;
 
-            ULONG bytesTransferred = 0;
-            if (!fsp.AddDirInfo(dirInfo, Buffer, Length, &bytesTransferred)) {
+            if (!addFn(dirInfo, Buffer, Length, &totalTransferred)) {
+                reachedEnd = false;
                 break;
             }
+        }
+
+        if (reachedEnd) {
+            addFn(nullptr, Buffer, Length, &totalTransferred);
         }
 
         if (PBytesTransferred) *PBytesTransferred = totalTransferred;
         return STATUS_SUCCESS;
     }
 
+    static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PWSTR Pattern, PWSTR Marker, PVOID Buffer, ULONG Length, PULONG PBytesTransferred) {
+        (void)Pattern;
+        auto* session = reinterpret_cast<WinFspMountSession*>(FileSystem->UserContext);
+        auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
+        auto addAdapter = [](FSP_FSCTL_DIR_INFO* di, PVOID buf, ULONG len, PULONG pXfer) -> BOOLEAN {
+            return WinFspApi::Get().AddDirInfo(di, buf, len, pXfer);
+        };
+        return ReadDirectoryImpl(session, ctx, Marker, Buffer, Length, PBytesTransferred, addAdapter);
+    }
+
     static NTSTATUS CbSetDelete(FSP_FILE_SYSTEM* FileSystem, PVOID FileContext, PWSTR FileName, BOOLEAN DeleteFile) {
         (void)FileSystem; (void)FileName;
         auto* ctx = reinterpret_cast<BtrfsFileContext*>(FileContext);
         if (ctx) {
+            std::lock_guard<std::mutex> lock(ctx->ctxMutex);
             ctx->deleteOnClose = (DeleteFile != FALSE);
         }
         return STATUS_SUCCESS;
+    }
+
+private:
+    void initInterface() {
+        std::memset(&interface_, 0, sizeof(interface_));
+        interface_.GetVolumeInfo = CbGetVolumeInfo;
+        interface_.SetVolumeLabel = CbSetVolumeLabel;
+        interface_.GetSecurityByName = CbGetSecurityByName;
+        interface_.Create = CbCreate;
+        interface_.Open = CbOpen;
+        interface_.Overwrite = CbOverwrite;
+        interface_.Cleanup = CbCleanup;
+        interface_.Close = CbClose;
+        interface_.Read = CbRead;
+        interface_.Write = CbWrite;
+        interface_.Flush = CbFlush;
+        interface_.GetFileInfo = CbGetFileInfo;
+        interface_.SetBasicInfo = CbSetBasicInfo;
+        interface_.SetFileSize = CbSetFileSize;
+        interface_.Rename = CbRename;
+        interface_.ReadDirectory = CbReadDirectory;
+        interface_.SetDelete = CbSetDelete;
+    }
+
+    static std::string WStringToString(const std::wstring& wstr) {
+        if (wstr.empty()) return "";
+        int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), nullptr, 0, nullptr, nullptr);
+        if (len <= 0) return "";
+        std::string str(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), str.data(), len, nullptr, nullptr);
+        return str;
+    }
+
+    static std::wstring StringToWString(const std::string& str) {
+        if (str.empty()) return L"";
+        int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
+        if (len <= 0) return L"";
+        std::wstring wstr(static_cast<size_t>(len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), wstr.data(), len);
+        return wstr;
+    }
+
+    static std::string NormalizePath(PWSTR FileName) {
+        std::wstring wpath(FileName ? FileName : L"\\");
+        for (auto& c : wpath) {
+            if (c == L'\\') c = L'/';
+        }
+        std::string path = WStringToString(wpath);
+        if (path.empty() || path[0] != '/') {
+            path = "/" + path;
+        }
+        return path;
+    }
+
+    void populateFileInfo(const std::string& path, FSP_FSCTL_FILE_INFO* FileInfo) {
+        if (!FileInfo) return;
+        std::memset(FileInfo, 0, sizeof(FSP_FSCTL_FILE_INFO));
+
+        BtrfsFileInfo info{};
+        if (path == "/" || !fs_->getFileInfo(path, info)) {
+            FileInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+            FileInfo->AllocationSize = 4096;
+            FileInfo->FileSize = 0;
+            FileInfo->HardLinks = 1;
+            return;
+        }
+
+        if (info.isDirectory) {
+            FileInfo->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+            FileInfo->AllocationSize = 4096;
+            FileInfo->FileSize = 0;
+        } else {
+            FileInfo->FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+            FileInfo->FileSize = info.size;
+            FileInfo->AllocationSize = (info.size + 4095ULL) & ~4095ULL;
+        }
+
+        uint64_t winTime = (info.mtime + 11644473600ULL) * 10000000ULL;
+        FileInfo->CreationTime = winTime;
+        FileInfo->LastAccessTime = winTime;
+        FileInfo->LastWriteTime = winTime;
+        FileInfo->ChangeTime = winTime;
+        FileInfo->HardLinks = info.nlink ? info.nlink : 1;
+        FileInfo->IndexNumber = info.inodeNumber;
     }
 };
 

@@ -283,6 +283,32 @@ private:
         }
     }
 
+    static std::string escapeJson(const std::string& input) {
+        std::string out;
+        out.reserve(input.size() + 8);
+        for (unsigned char c : input) {
+            switch (c) {
+                case '\\': out += "\\\\"; break;
+                case '"':  out += "\\\""; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
+
     int handleIpcCommand(uint32_t cmd, const std::string& request, std::string& response) {
         std::stringstream ss;
         switch (cmd) {
@@ -304,8 +330,10 @@ private:
                 for (const auto& [drive, vol] : mounts_) {
                     if (!first) ss << ",";
                     first = false;
-                    ss << "{\"drive\":\"" << drive << "\",\"device\":\"" << vol.devicePath
-                       << "\",\"subvol\":\"" << vol.subvolumeName << "\",\"totalBytes\":"
+                    ss << "{\"drive\":\"" << escapeJson(drive)
+                       << "\",\"device\":\"" << escapeJson(vol.devicePath)
+                       << "\",\"subvol\":\"" << escapeJson(vol.subvolumeName)
+                       << "\",\"totalBytes\":"
                        << (vol.fs ? vol.fs->getTotalBytes() : 0) << "}";
                 }
                 ss << "]}";
@@ -322,9 +350,9 @@ private:
                 std::string err;
                 int res = mountVolume(dev, drive, subvol, err);
                 if (res == 0) {
-                    response = "{\"status\":\"mounted\",\"drive\":\"" + drive + "\"}";
+                    response = "{\"status\":\"mounted\",\"drive\":\"" + escapeJson(drive) + "\"}";
                 } else {
-                    response = "{\"status\":\"error\",\"message\":\"" + err + "\"}";
+                    response = "{\"status\":\"error\",\"message\":\"" + escapeJson(err) + "\"}";
                 }
                 return res;
             }
@@ -334,9 +362,9 @@ private:
                 std::string err;
                 int res = unmountVolume(drive, err);
                 if (res == 0) {
-                    response = "{\"status\":\"unmounted\",\"drive\":\"" + drive + "\"}";
+                    response = "{\"status\":\"unmounted\",\"drive\":\"" + escapeJson(drive) + "\"}";
                 } else {
-                    response = "{\"status\":\"error\",\"message\":\"" + err + "\"}";
+                    response = "{\"status\":\"error\",\"message\":\"" + escapeJson(err) + "\"}";
                 }
                 return res;
             }
@@ -370,8 +398,8 @@ private:
                         for (const auto& s : subvols) {
                             if (!first) ss << ",";
                             first = false;
-                            ss << "{\"drive\":\"" << drive << "\",\"id\":" << s.id
-                               << ",\"name\":\"" << s.name << "\",\"isSnapshot\":"
+                            ss << "{\"drive\":\"" << escapeJson(drive) << "\",\"id\":" << s.id
+                               << ",\"name\":\"" << escapeJson(s.name) << "\",\"isSnapshot\":"
                                << (s.is_snapshot ? "true" : "false") << "}";
                         }
                     }
@@ -508,19 +536,31 @@ int main(int argc, char* argv[]) {
         }
 #endif
         if (action == "run" || action == "--console" || action == "-c" || action == "--debug") {
+            static std::atomic<bool> s_StopRequested{false};
             auto& daemon = titanbtrfs::TitanBtrfsDaemon::Get();
             daemon.start();
 
+#ifdef _WIN32
+            SetConsoleCtrlHandler([](DWORD ctrlType) -> BOOL {
+                if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT ||
+                    ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT) {
+                    s_StopRequested.store(true, std::memory_order_relaxed);
+                    return TRUE;
+                }
+                return FALSE;
+            }, TRUE);
+#endif
             std::signal(SIGINT, [](int) {
-                titanbtrfs::TitanBtrfsDaemon::Get().stop();
+                s_StopRequested.store(true, std::memory_order_relaxed);
             });
             std::signal(SIGTERM, [](int) {
-                titanbtrfs::TitanBtrfsDaemon::Get().stop();
+                s_StopRequested.store(true, std::memory_order_relaxed);
             });
 
-            while (daemon.isRunning()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            while (daemon.isRunning() && !s_StopRequested.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
+            daemon.stop();
             return 0;
         }
 

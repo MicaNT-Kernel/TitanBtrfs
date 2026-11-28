@@ -9,12 +9,14 @@
 #include <filesystem>
 #include <mutex>
 #include <cstring>
+#include <algorithm>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #endif
 
 namespace titanbtrfs {
@@ -35,6 +37,7 @@ private:
     std::string path_;
     uint64_t size_{0};
     uint32_t sectorSize_{4096};
+    bool isRawDevice_{false};
     mutable std::mutex ioMutex_;
 #ifdef _WIN32
     HANDLE fileHandle_{INVALID_HANDLE_VALUE};
@@ -44,7 +47,7 @@ private:
 
 public:
     FileBlockDevice(const std::string& path, uint64_t initialSize = 0, uint32_t sectorSize = 4096)
-        : path_(path), sectorSize_(sectorSize) {
+        : path_(path), sectorSize_(sectorSize ? sectorSize : 4096) {
         openOrCreate(initialSize);
     }
 
@@ -55,9 +58,10 @@ public:
     void openOrCreate(uint64_t initialSize) {
         std::lock_guard<std::mutex> lock(ioMutex_);
 #ifdef _WIN32
+        isRawDevice_ = (path_.rfind("\\\\.\\", 0) == 0 || path_.rfind("\\??\\", 0) == 0);
         DWORD access = GENERIC_READ | GENERIC_WRITE;
         DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        DWORD disposition = OPEN_ALWAYS;
+        DWORD disposition = isRawDevice_ ? OPEN_EXISTING : OPEN_ALWAYS;
         DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
 
         fileHandle_ = CreateFileA(
@@ -74,13 +78,22 @@ public:
             throw std::runtime_error("Failed to open or create block device file: " + path_);
         }
 
-        LARGE_INTEGER liSize;
-        if (GetFileSizeEx(fileHandle_, &liSize)) {
+        LARGE_INTEGER liSize{};
+        if (GetFileSizeEx(fileHandle_, &liSize) && liSize.QuadPart > 0) {
             size_ = static_cast<uint64_t>(liSize.QuadPart);
+        } else {
+            GET_LENGTH_INFORMATION lengthInfo{};
+            DWORD bytesReturned = 0;
+            if (DeviceIoControl(fileHandle_, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0,
+                                &lengthInfo, sizeof(lengthInfo), &bytesReturned, nullptr) &&
+                lengthInfo.Length.QuadPart > 0) {
+                size_ = static_cast<uint64_t>(lengthInfo.Length.QuadPart);
+            }
         }
 
-        if (size_ < initialSize && initialSize > 0) {
-            LARGE_INTEGER liNewSize;
+        if (!isRawDevice_ && size_ < initialSize && initialSize > 0 &&
+            initialSize <= static_cast<uint64_t>(INT64_MAX)) {
+            LARGE_INTEGER liNewSize{};
             liNewSize.QuadPart = static_cast<LONGLONG>(initialSize);
             if (SetFilePointerEx(fileHandle_, liNewSize, nullptr, FILE_BEGIN) &&
                 SetEndOfFile(fileHandle_)) {
@@ -101,10 +114,11 @@ public:
         }
 
         stream_.seekg(0, std::ios::end);
-        size_ = static_cast<uint64_t>(stream_.tellg());
+        auto pos = stream_.tellg();
+        size_ = (pos > 0) ? static_cast<uint64_t>(pos) : 0;
 
         if (size_ < initialSize && initialSize > 0) {
-            stream_.seekp(initialSize - 1);
+            stream_.seekp(static_cast<std::streamoff>(initialSize - 1));
             stream_.put('\0');
             stream_.flush();
             size_ = initialSize;
@@ -130,22 +144,35 @@ public:
 
     bool read(uint64_t offset, void* buffer, size_t size) override {
         std::lock_guard<std::mutex> lock(ioMutex_);
-        if (offset + size > size_) {
+        if (size == 0) return true;
+        if (!buffer) return false;
+        if (offset > UINT64_MAX - size) return false;
+        if (offset > size_ || size > size_ - offset) return false;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            size > static_cast<uint64_t>(INT64_MAX) - offset) {
             return false;
         }
 
 #ifdef _WIN32
-        LARGE_INTEGER liOffset;
+        if (fileHandle_ == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER liOffset{};
         liOffset.QuadPart = static_cast<LONGLONG>(offset);
         if (!SetFilePointerEx(fileHandle_, liOffset, nullptr, FILE_BEGIN)) {
             return false;
         }
 
-        DWORD bytesRead = 0;
-        if (!ReadFile(fileHandle_, buffer, static_cast<DWORD>(size), &bytesRead, nullptr)) {
-            return false;
+        auto* dst = static_cast<uint8_t*>(buffer);
+        size_t remaining = size;
+        while (remaining > 0) {
+            DWORD chunkReq = static_cast<DWORD>(std::min<size_t>(remaining, 0x7FFFFFFFu));
+            DWORD bytesRead = 0;
+            if (!ReadFile(fileHandle_, dst, chunkReq, &bytesRead, nullptr) || bytesRead != chunkReq) {
+                return false;
+            }
+            dst += bytesRead;
+            remaining -= bytesRead;
         }
-        return bytesRead == size;
+        return true;
 #else
         stream_.seekg(static_cast<std::streamoff>(offset));
         stream_.read(reinterpret_cast<char*>(buffer), static_cast<std::streamsize>(size));
@@ -155,22 +182,41 @@ public:
 
     bool write(uint64_t offset, const void* buffer, size_t size) override {
         std::lock_guard<std::mutex> lock(ioMutex_);
+        if (size == 0) return true;
+        if (!buffer) return false;
+        if (offset > UINT64_MAX - size) return false;
+        if (offset > static_cast<uint64_t>(INT64_MAX) ||
+            size > static_cast<uint64_t>(INT64_MAX) - offset) {
+            return false;
+        }
+        if (isRawDevice_ && (offset > size_ || size > size_ - offset)) {
+            return false;
+        }
+
 #ifdef _WIN32
-        LARGE_INTEGER liOffset;
+        if (fileHandle_ == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER liOffset{};
         liOffset.QuadPart = static_cast<LONGLONG>(offset);
         if (!SetFilePointerEx(fileHandle_, liOffset, nullptr, FILE_BEGIN)) {
             return false;
         }
 
-        DWORD bytesWritten = 0;
-        if (!WriteFile(fileHandle_, buffer, static_cast<DWORD>(size), &bytesWritten, nullptr)) {
-            return false;
+        const auto* src = static_cast<const uint8_t*>(buffer);
+        size_t remaining = size;
+        while (remaining > 0) {
+            DWORD chunkReq = static_cast<DWORD>(std::min<size_t>(remaining, 0x7FFFFFFFu));
+            DWORD bytesWritten = 0;
+            if (!WriteFile(fileHandle_, src, chunkReq, &bytesWritten, nullptr) || bytesWritten != chunkReq) {
+                return false;
+            }
+            src += bytesWritten;
+            remaining -= bytesWritten;
         }
 
         if (offset + size > size_) {
             size_ = offset + size;
         }
-        return bytesWritten == size;
+        return true;
 #else
         stream_.seekp(static_cast<std::streamoff>(offset));
         stream_.write(reinterpret_cast<const char*>(buffer), static_cast<std::streamsize>(size));
@@ -202,6 +248,7 @@ public:
     }
 
     uint64_t size() const override {
+        std::lock_guard<std::mutex> lock(ioMutex_);
         return size_;
     }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "titanbtrfs/device.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,9 +22,11 @@ namespace titanbtrfs {
 // Btrfs On-Disk Magic & Constants
 // ============================================================================
 
-constexpr uint64_t BTRFS_SUPER_INFO_OFFSET = 0x10000; // 64 KiB
-constexpr uint64_t BTRFS_MAGIC_OFFSET      = 0x10040; // 64 KiB + 64 bytes
-constexpr const char* BTRFS_MAGIC_STR      = "_BHRfS_M"; // 8 bytes
+constexpr uint64_t BTRFS_SUPER_INFO_OFFSET        = 0x10000;   // 64 KiB primary superblock
+constexpr uint64_t BTRFS_SUPER_BACKUP_SMALL_OFF   = 0x20000;   // 128 KiB backup mirror for small volumes
+constexpr uint64_t BTRFS_SUPER_BACKUP1_OFFSET     = 0x4000000; // 64 MiB canonical Linux Btrfs backup mirror 1
+constexpr uint64_t BTRFS_MAGIC_OFFSET             = 0x10040;   // 64 KiB + 64 bytes
+constexpr const char* BTRFS_MAGIC_STR             = "_BHRfS_M"; // 8 bytes
 
 constexpr uint32_t BTRFS_DEFAULT_SECTOR_SIZE = 4096;
 constexpr uint32_t BTRFS_DEFAULT_NODE_SIZE   = 16384;
@@ -190,7 +193,10 @@ struct BtrfsSuperBlock {
     uint64_t uuid_tree_generation{0};
     uint8_t  reserved[240]{0};
     uint8_t  sys_chunk_array[2048]{0};
+    uint8_t  super_roots_and_pad[4096 - 2859]{0}; // Pad superblock to exact 4096-byte Linux Btrfs layout
 };
+static_assert(offsetof(BtrfsSuperBlock, magic) == 0x40, "BtrfsSuperBlock::magic must be at offset 0x40");
+static_assert(sizeof(BtrfsSuperBlock) == 4096, "BtrfsSuperBlock must be exactly 4096 bytes");
 
 struct BtrfsHeader {
     uint8_t  csum[BTRFS_CSUM_SIZE]{0};
@@ -350,6 +356,27 @@ public:
     explicit BtrfsFileSystem(std::shared_ptr<BlockDevice> device)
         : device_(std::move(device)) {}
 
+    static bool isPowerOfTwo(uint32_t v) noexcept {
+        return v != 0 && (v & (v - 1)) == 0;
+    }
+
+    static bool validateSuperblockGeometry(const BtrfsSuperBlock& sb) noexcept {
+        if (std::memcmp(sb.magic, BTRFS_MAGIC_STR, 8) != 0) return false;
+        if (sb.csum_type != 0) return false; // Only CRC32C (0) is supported
+        if (!isPowerOfTwo(sb.sectorsize) || sb.sectorsize < 512 || sb.sectorsize > 65536) return false;
+        if (!isPowerOfTwo(sb.nodesize) || sb.nodesize < sb.sectorsize || sb.nodesize > 65536) return false;
+        if (sb.total_bytes == 0) return false;
+        return true;
+    }
+
+    static bool verifySuperblockChecksum(const BtrfsSuperBlock& sb) noexcept {
+        const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb);
+        uint32_t calcCrc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
+        uint32_t diskCrc = 0;
+        std::memcpy(&diskCrc, sb.csum, sizeof(uint32_t));
+        return calcCrc == diskCrc;
+    }
+
     // ------------------------------------------------------------------------
     // Formatting & Mounting
     // ------------------------------------------------------------------------
@@ -358,6 +385,12 @@ public:
         std::lock_guard<std::mutex> lock(fsMutex_);
 
         if (!device_ || totalBytes < 16 * 1024 * 1024) { // Minimum 16 MB
+            return false;
+        }
+        if (!isPowerOfTwo(sectorSize) || sectorSize < 512 || sectorSize > 65536) {
+            return false;
+        }
+        if (!isPowerOfTwo(nodeSize) || nodeSize < sectorSize || nodeSize > 65536) {
             return false;
         }
 
@@ -388,14 +421,13 @@ public:
         std::memcpy(sb_.label, label.data(), cch);
         sb_.label[cch] = '\0';
 
-        // Calculate Superblock Checksum
-        // Btrfs CRC32C over bytes [0x20 .. sizeof(BtrfsSuperBlock)]
+        // Calculate Superblock Checksum over full 4064 bytes [0x20 .. 0x1000]
         const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb_);
         uint32_t crc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
         std::memcpy(sb_.csum, &crc, sizeof(uint32_t));
 
-        // Write Superblock to Disk at 64 KiB
-        if (!device_->write(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_))) {
+        // Write Primary Superblock to Disk at 64 KiB + Backup Superblock Mirror(s)
+        if (!writeSuperblockAndBackups()) {
             return false;
         }
 
@@ -442,23 +474,17 @@ public:
         if (!device_) return false;
 
         // Read Superblock from 64 KiB
-        if (!device_->read(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_))) {
+        BtrfsSuperBlock diskSb{};
+        if (!device_->read(BTRFS_SUPER_INFO_OFFSET, &diskSb, sizeof(diskSb))) {
             return false;
         }
 
-        // Verify Magic
-        if (std::memcmp(sb_.magic, BTRFS_MAGIC_STR, 8) != 0) {
+        // Verify Magic, Geometry (power-of-2 non-zero sector/node sizes, csum_type == 0), and CRC32C
+        if (!validateSuperblockGeometry(diskSb) || !verifySuperblockChecksum(diskSb)) {
             return false;
         }
 
-        // Verify Checksum
-        const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb_);
-        uint32_t calcCrc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
-        uint32_t diskCrc = 0;
-        std::memcpy(&diskCrc, sb_.csum, sizeof(uint32_t));
-        if (calcCrc != diskCrc) {
-            return false;
-        }
+        sb_ = diskSb;
 
         // Initialize default structures if not loaded
         if (subvolumes_.empty()) {
@@ -487,12 +513,31 @@ public:
     // ------------------------------------------------------------------------
     // Volume & Superblock Telemetry
     // ------------------------------------------------------------------------
-    uint64_t getTotalBytes() const { return sb_.total_bytes; }
-    uint64_t getBytesUsed() const { return sb_.bytes_used; }
-    uint32_t getSectorSize() const { return sb_.sectorsize ? sb_.sectorsize : 4096; }
-    uint32_t getNodeSize() const { return sb_.nodesize ? sb_.nodesize : 16384; }
-    uint64_t getGeneration() const { return sb_.generation; }
-    std::string getLabel() const { return std::string(sb_.label); }
+    uint64_t getTotalBytes() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return sb_.total_bytes;
+    }
+    uint64_t getBytesUsed() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return sb_.bytes_used;
+    }
+    uint32_t getSectorSize() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return sb_.sectorsize ? sb_.sectorsize : 4096;
+    }
+    uint32_t getNodeSize() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return sb_.nodesize ? sb_.nodesize : 16384;
+    }
+    uint64_t getGeneration() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return sb_.generation;
+    }
+    std::string getLabel() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        size_t len = ::strnlen(sb_.label, sizeof(sb_.label));
+        return std::string(sb_.label, len);
+    }
 
     // ------------------------------------------------------------------------
     // Subvolume Management
@@ -521,7 +566,9 @@ public:
 
     bool createSubvolume(const std::string& name, uint64_t parentId = BTRFS_FS_TREE_OBJECTID, uint64_t* outId = nullptr) {
         std::lock_guard<std::mutex> lock(fsMutex_);
-        if (name.empty()) return false;
+        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) return false;
+        if (subvolumes_.find(parentId) == subvolumes_.end()) return false;
+        if (findChildInode(BTRFS_FIRST_FREE_OBJECTID, name, parentId) != 0) return false;
 
         uint64_t newSubvolId = nextFreeSubvolId_++;
         BtrfsSubvolumeInfo sub;
@@ -544,10 +591,20 @@ public:
         trees_[newSubvolId][BTRFS_FIRST_FREE_OBJECTID] = rootDir;
         dirEntries_[newSubvolId][BTRFS_FIRST_FREE_OBJECTID] = {};
 
-        // Link into parent directory entries
+        // Allocate a distinct subvolume reference inode inside parent (NEVER parent root inode 256!)
+        uint64_t refInode = nextFreeInode_++;
+        InodeRecord subvolRef{};
+        subvolRef.name = name;
+        subvolRef.parentInode = BTRFS_FIRST_FREE_OBJECTID;
+        subvolRef.item.generation = sub.generation;
+        subvolRef.item.mode = 0040755;
+        subvolRef.item.nlink = 1;
+        trees_[parentId][refInode] = subvolRef;
+        dirEntries_[parentId][refInode] = {};
+
         BtrfsDirEntry entry;
         entry.name = name;
-        entry.inodeNumber = BTRFS_FIRST_FREE_OBJECTID;
+        entry.inodeNumber = refInode;
         entry.fileType = BTRFS_FT_DIR;
         dirEntries_[parentId][BTRFS_FIRST_FREE_OBJECTID].push_back(entry);
 
@@ -665,16 +722,23 @@ public:
     bool writeFile(const std::string& path, uint64_t offset, const std::vector<uint8_t>& data, size_t& bytesWritten) {
         std::lock_guard<std::mutex> lock(fsMutex_);
         bytesWritten = 0;
+        if (offset > UINT64_MAX - data.size()) return false;
+        const uint64_t endPos = offset + data.size();
+        if (sb_.total_bytes > 0 && endPos > sb_.total_bytes) return false;
+        if (endPos > (256ULL * 1024 * 1024)) return false;
+
         uint64_t ino = resolvePath(path, currentSubvolId_);
         if (ino == 0) return false;
 
-        auto& tree = trees_[currentSubvolId_];
+        auto subIt = trees_.find(currentSubvolId_);
+        if (subIt == trees_.end()) return false;
+        auto& tree = subIt->second;
         auto it = tree.find(ino);
         if (it == tree.end() || (it->second.item.mode & 0040000)) return false;
 
         auto& rec = it->second;
-        if (offset + data.size() > rec.inlineData.size()) {
-            rec.inlineData.resize(offset + data.size());
+        if (endPos > rec.inlineData.size()) {
+            rec.inlineData.resize(static_cast<size_t>(endPos), 0);
         }
 
         if (!data.empty()) {
@@ -705,10 +769,13 @@ public:
         bytesRead = 0;
         data.clear();
 
+        auto subIt = trees_.find(currentSubvolId_);
+        if (subIt == trees_.end()) return false;
+
         uint64_t ino = resolvePath(path, currentSubvolId_);
         if (ino == 0) return false;
 
-        const auto& tree = trees_.at(currentSubvolId_);
+        const auto& tree = subIt->second;
         auto it = tree.find(ino);
         if (it == tree.end() || (it->second.item.mode & 0040000)) return false;
 
@@ -717,20 +784,25 @@ public:
             return true; // EOF, 0 bytes read
         }
 
-        size_t available = rec.inlineData.size() - offset;
+        size_t available = static_cast<size_t>(rec.inlineData.size() - offset);
         size_t toRead = std::min(size, available);
         data.resize(toRead);
-        std::memcpy(data.data(), rec.inlineData.data() + offset, toRead);
+        if (toRead > 0) {
+            std::memcpy(data.data(), rec.inlineData.data() + offset, toRead);
+        }
         bytesRead = toRead;
         return true;
     }
 
     bool getFileInfo(const std::string& path, BtrfsFileInfo& outInfo) const {
         std::lock_guard<std::mutex> lock(fsMutex_);
+        auto subIt = trees_.find(currentSubvolId_);
+        if (subIt == trees_.end()) return false;
+
         uint64_t ino = resolvePath(path, currentSubvolId_);
         if (ino == 0) return false;
 
-        const auto& tree = trees_.at(currentSubvolId_);
+        const auto& tree = subIt->second;
         auto it = tree.find(ino);
         if (it == tree.end()) return false;
 
@@ -742,8 +814,8 @@ public:
         outInfo.nlink = rec.item.nlink;
         outInfo.uid = rec.item.uid;
         outInfo.gid = rec.item.gid;
-        outInfo.mtime = rec.item.mtime.sec;
-        outInfo.ctime = rec.item.ctime.sec;
+        outInfo.mtime = static_cast<uint64_t>(rec.item.mtime.sec);
+        outInfo.ctime = static_cast<uint64_t>(rec.item.ctime.sec);
         outInfo.isDirectory = (rec.item.mode & 0040000) != 0;
         return true;
     }
@@ -820,18 +892,67 @@ public:
         return true;
     }
 
-    bool renamePath(const std::string& oldPath, const std::string& newPath) {
+    bool renamePath(const std::string& oldPath, const std::string& newPath, bool replaceIfExists = false) {
         std::lock_guard<std::mutex> lock(fsMutex_);
+        auto subIt = trees_.find(currentSubvolId_);
+        if (subIt == trees_.end()) return false;
+
         std::string oldParent, oldName, newParent, newName;
         splitPath(oldPath, oldParent, oldName);
         splitPath(newPath, newParent, newName);
+        if (oldName.empty() || newName.empty()) return false;
 
         uint64_t oldParentIno = resolvePath(oldParent, currentSubvolId_);
         uint64_t newParentIno = resolvePath(newParent, currentSubvolId_);
         if (oldParentIno == 0 || newParentIno == 0) return false;
 
+        auto& tree = subIt->second;
+        auto newParentIt = tree.find(newParentIno);
+        if (newParentIt == tree.end() || !(newParentIt->second.item.mode & 0040000)) return false;
+
         uint64_t targetIno = findChildInode(oldParentIno, oldName, currentSubvolId_);
-        if (targetIno == 0) return false;
+        if (targetIno == 0 || targetIno == BTRFS_FIRST_FREE_OBJECTID) return false;
+
+        auto targetIt = tree.find(targetIno);
+        if (targetIt == tree.end()) return false;
+
+        // Self-rename is a safe no-op
+        if (oldParentIno == newParentIno && oldName == newName) {
+            return true;
+        }
+
+        // Prevent moving a directory into itself or any of its descendants (subtree cycle)
+        const bool targetIsDir = (targetIt->second.item.mode & 0040000) != 0;
+        if (targetIsDir) {
+            uint64_t walker = newParentIno;
+            size_t depthGuard = tree.size() + 1;
+            while (depthGuard-- > 0) {
+                if (walker == targetIno) return false;
+                if (walker == BTRFS_FIRST_FREE_OBJECTID) break;
+                auto wIt = tree.find(walker);
+                if (wIt == tree.end()) return false;
+                if (wIt->second.parentInode == walker) break;
+                walker = wIt->second.parentInode;
+            }
+        }
+
+        // Check destination collision
+        uint64_t existingDest = findChildInode(newParentIno, newName, currentSubvolId_);
+        if (existingDest != 0) {
+            if (existingDest == targetIno) return true;
+            if (!replaceIfExists) return false;
+
+            auto destIt = tree.find(existingDest);
+            if (destIt != tree.end()) {
+                if (destIt->second.item.mode & 0040000) {
+                    return false; // Refuse replacing an existing directory
+                }
+                tree.erase(destIt);
+            }
+            auto& destEntries = dirEntries_[currentSubvolId_][newParentIno];
+            destEntries.erase(std::remove_if(destEntries.begin(), destEntries.end(),
+                [existingDest](const BtrfsDirEntry& e) { return e.inodeNumber == existingDest; }), destEntries.end());
+        }
 
         // Remove from old directory
         auto& oldEntries = dirEntries_[currentSubvolId_][oldParentIno];
@@ -839,7 +960,7 @@ public:
             [targetIno](const BtrfsDirEntry& e) { return e.inodeNumber == targetIno; }), oldEntries.end());
 
         // Update Inode Record
-        auto& rec = trees_[currentSubvolId_][targetIno];
+        auto& rec = tree[targetIno];
         rec.name = newName;
         rec.parentInode = newParentIno;
 
@@ -847,7 +968,7 @@ public:
         BtrfsDirEntry entry;
         entry.name = newName;
         entry.inodeNumber = targetIno;
-        entry.fileType = (rec.item.mode & 0040000) ? BTRFS_FT_DIR : BTRFS_FT_REG_FILE;
+        entry.fileType = targetIsDir ? BTRFS_FT_DIR : BTRFS_FT_REG_FILE;
         entry.size = rec.item.size;
         dirEntries_[currentSubvolId_][newParentIno].push_back(entry);
 
@@ -929,36 +1050,98 @@ public:
     bool repair(BtrfsScrubReport& report) {
         std::lock_guard<std::mutex> lock(fsMutex_);
         report = BtrfsScrubReport{};
+        if (!device_) {
+            report.errors.push_back("No underlying block device available.");
+            return false;
+        }
 
-        // Recompute valid superblock checksum and write back to disk
-        commitSuperblock();
-        report.tornWritesFixed++;
-        report.superblockValid = true;
-        report.treeRootsValid = true;
-        return true;
+        // Check if primary superblock is already valid
+        BtrfsSuperBlock primarySb{};
+        if (device_->read(BTRFS_SUPER_INFO_OFFSET, &primarySb, sizeof(primarySb)) &&
+            validateSuperblockGeometry(primarySb) &&
+            verifySuperblockChecksum(primarySb)) {
+            sb_ = primarySb;
+            report.superblockValid = true;
+            report.treeRootsValid = true;
+            return true;
+        }
+
+        // Primary superblock is corrupt: NEVER stamp a new CRC onto corrupt bytes!
+        // Restore strictly from a verified backup superblock mirror, or fail cleanly.
+        const uint64_t backupOffsets[] = { BTRFS_SUPER_BACKUP1_OFFSET, BTRFS_SUPER_BACKUP_SMALL_OFF };
+        for (uint64_t backupOff : backupOffsets) {
+            if (backupOff + sizeof(BtrfsSuperBlock) > device_->size()) continue;
+            BtrfsSuperBlock backupSb{};
+            if (device_->read(backupOff, &backupSb, sizeof(backupSb)) &&
+                validateSuperblockGeometry(backupSb) &&
+                verifySuperblockChecksum(backupSb)) {
+                sb_ = backupSb;
+                sb_.bytenr = BTRFS_SUPER_INFO_OFFSET;
+                const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb_);
+                uint32_t crc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
+                std::memcpy(sb_.csum, &crc, sizeof(uint32_t));
+                if (!device_->write(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_))) {
+                    report.errors.push_back("Failed to write restored primary superblock.");
+                    return false;
+                }
+                device_->flush();
+                report.tornWritesFixed = 1;
+                report.superblockValid = true;
+                report.treeRootsValid = true;
+                return true;
+            }
+        }
+
+        report.superblockValid = false;
+        report.treeRootsValid = false;
+        report.errors.push_back("Primary superblock is corrupt and no valid backup superblock was found.");
+        return false;
     }
 
-    // Corrupt superblock intentionally for self-healing repair testing
+    // Corrupt primary superblock intentionally for self-healing repair testing (leaves backup intact)
     void corruptSuperblockForTesting() {
         std::lock_guard<std::mutex> lock(fsMutex_);
+        BtrfsSuperBlock badSb = sb_;
         uint32_t bogusCrc = 0xDEADBEEF;
-        std::memcpy(sb_.csum, &bogusCrc, sizeof(uint32_t));
-        device_->write(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_));
+        std::memcpy(badSb.csum, &bogusCrc, sizeof(uint32_t));
+        device_->write(BTRFS_SUPER_INFO_OFFSET, &badSb, sizeof(badSb));
         device_->flush();
     }
 
 private:
+    bool writeSuperblockAndBackups() {
+        if (!device_) return false;
+        sb_.bytenr = BTRFS_SUPER_INFO_OFFSET;
+        const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb_);
+        uint32_t crc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
+        std::memcpy(sb_.csum, &crc, sizeof(uint32_t));
+
+        if (!device_->write(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_))) {
+            return false;
+        }
+
+        // Write verified backup mirrors with matching bytenr and CRC32C
+        const uint64_t backupOffsets[] = { BTRFS_SUPER_BACKUP_SMALL_OFF, BTRFS_SUPER_BACKUP1_OFFSET };
+        for (uint64_t backupOff : backupOffsets) {
+            if (backupOff + sizeof(BtrfsSuperBlock) <= device_->size()) {
+                BtrfsSuperBlock backup = sb_;
+                backup.bytenr = backupOff;
+                const uint8_t* bData = reinterpret_cast<const uint8_t*>(&backup);
+                uint32_t bCrc = Crc32c::Calculate(bData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
+                std::memcpy(backup.csum, &bCrc, sizeof(uint32_t));
+                device_->write(backupOff, &backup, sizeof(backup));
+            }
+        }
+        return true;
+    }
+
     void commitSuperblock() {
         sb_.bytes_used = 0;
         for (const auto& [id, sub] : subvolumes_) {
             sb_.bytes_used += sub.bytes_used;
         }
 
-        const uint8_t* sbData = reinterpret_cast<const uint8_t*>(&sb_);
-        uint32_t crc = Crc32c::Calculate(sbData + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
-        std::memcpy(sb_.csum, &crc, sizeof(uint32_t));
-
-        device_->write(BTRFS_SUPER_INFO_OFFSET, &sb_, sizeof(sb_));
+        writeSuperblockAndBackups();
         device_->flush();
     }
 

@@ -1,6 +1,10 @@
 #include "titanbtrfs/btrfs.hpp"
 #include "titanbtrfs/device.hpp"
 #include "titanbtrfs/compression.hpp"
+#include "titanbtrfs/ipc.hpp"
+#ifdef _WIN32
+#include "titanbtrfs/winfsp_bridge.hpp"
+#endif
 #include <iostream>
 #include <vector>
 #include <string>
@@ -307,6 +311,157 @@ bool Test_Compression_LZ4_And_RLE() {
     return true;
 }
 
+bool Test_Hardening_Regressions() {
+    std::cout << "[*] Running Test_Hardening_Regressions...\n";
+
+    // 1. Real 4096-byte Linux-compatible BtrfsSuperBlock layout
+    static_assert(sizeof(BtrfsSuperBlock) == 4096, "BtrfsSuperBlock must be 4096 bytes");
+    static_assert(offsetof(BtrfsSuperBlock, magic) == 0x40, "BtrfsSuperBlock::magic must be at 0x40");
+
+    // 2. LZ4 tiny inputs (< 12B) & bad offset rejection
+    for (size_t sz = 0; sz <= 16; ++sz) {
+        std::vector<uint8_t> raw(sz);
+        for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>(0x41 + i);
+        std::vector<uint8_t> comp;
+        CompressionEngine::CompressLZ4(raw, comp);
+        std::vector<uint8_t> decomp(sz, 0xCC);
+        TEST_ASSERT(CompressionEngine::DecompressLZ4(comp, decomp), "LZ4 tiny roundtrip failed");
+        TEST_ASSERT(decomp == raw, "LZ4 tiny payload mismatch");
+    }
+    std::vector<uint8_t> badOff = { 0x10, 0x55, 0x00, 0x00 };
+    std::vector<uint8_t> out(16, 0);
+    TEST_ASSERT(!CompressionEngine::DecompressLZ4(badOff, out), "Zero offset must be rejected");
+    std::vector<uint8_t> overOff = { 0x10, 0x55, 0x40, 0x00 };
+    TEST_ASSERT(!CompressionEngine::DecompressLZ4(overOff, out), "Out-of-bounds offset must be rejected");
+
+    // 3. Superblock validation (power-of-2, csum_type == 0, non-zero) + repair() MUST NOT stamp corrupt bytes
+    std::string imgPath = "test_hardening_btrfs.img";
+    uint64_t sizeBytes = 32 * 1024 * 1024;
+    auto dev = std::make_shared<FileBlockDevice>(imgPath, sizeBytes);
+    BtrfsFileSystem fs(dev);
+    TEST_ASSERT(!fs.format(sizeBytes, 0, 16384, "Bad"), "Zero sectorSize must be rejected");
+    TEST_ASSERT(!fs.format(sizeBytes, 3000, 16384, "Bad"), "Non-power-of-2 sectorSize must be rejected");
+    TEST_ASSERT(fs.format(sizeBytes, 4096, 16384, "HardenedBtrfs"), "Valid format must succeed");
+
+    // Verify 4064-byte CRC32C covers full [0x20..0x1000]
+    BtrfsSuperBlock diskSb{};
+    TEST_ASSERT(dev->read(BTRFS_SUPER_INFO_OFFSET, &diskSb, sizeof(diskSb)), "Read primary SB failed");
+    uint32_t expectedCrc = Crc32c::Calculate(reinterpret_cast<const uint8_t*>(&diskSb) + 0x20, 4064);
+    uint32_t storedCrc = 0;
+    std::memcpy(&storedCrc, diskSb.csum, sizeof(uint32_t));
+    TEST_ASSERT(expectedCrc == storedCrc, "Superblock CRC32C must cover full 4064 bytes [0x20..0x1000]");
+
+    // Subvolume self-loop regression: /@sub1/@sub1 must NOT resolve to root inode 256!
+    uint64_t subId = 0;
+    TEST_ASSERT(fs.createSubvolume("@sub1", BTRFS_FS_TREE_OBJECTID, &subId), "createSubvolume failed");
+    BtrfsFileInfo subInfo{};
+    TEST_ASSERT(fs.getFileInfo("/@sub1", subInfo), "/@sub1 must exist");
+    TEST_ASSERT(subInfo.inodeNumber != BTRFS_FIRST_FREE_OBJECTID, "Subvolume entry must NOT alias root inode 256");
+    TEST_ASSERT(!fs.getFileInfo("/@sub1/@sub1", subInfo), "Subvolume self-loop /@sub1/@sub1 must NOT exist");
+
+    // Rename collision, self-rename, subtree-cycle, and writeFile overflow
+    TEST_ASSERT(fs.createDirectory("/a"), "mkdir /a failed");
+    TEST_ASSERT(fs.createDirectory("/a/b"), "mkdir /a/b failed");
+    TEST_ASSERT(fs.createFile("/f1"), "create /f1 failed");
+    TEST_ASSERT(fs.createFile("/f2"), "create /f2 failed");
+    TEST_ASSERT(fs.renamePath("/f1", "/f1"), "Self-rename must succeed as no-op");
+    TEST_ASSERT(!fs.renamePath("/f1", "/f2", false), "Collision rename without replace must fail");
+    TEST_ASSERT(!fs.renamePath("/a", "/a/b/sub"), "Moving directory into its own subtree must fail");
+    size_t written = 0;
+    std::vector<uint8_t> oneByte = { 0x42 };
+    TEST_ASSERT(!fs.writeFile("/f1", UINT64_MAX - 1, oneByte, written), "writeFile overflow must fail");
+
+    // Unmounted / non-existent subvolume must NOT throw std::out_of_range
+    BtrfsFileSystem unmountedFs(dev);
+    BtrfsFileInfo dummyInfo{};
+    TEST_ASSERT(!unmountedFs.getFileInfo("/anything", dummyInfo), "Unmounted getFileInfo must return false, not throw");
+
+    // Corrupt BOTH primary and backup superblocks -> repair() MUST fail cleanly (NOT stamp CRC on garbage!)
+    std::vector<uint8_t> garbage(4096, 0xAA);
+    TEST_ASSERT(dev->write(BTRFS_SUPER_INFO_OFFSET, garbage.data(), garbage.size()), "Write garbage primary failed");
+    TEST_ASSERT(dev->write(BTRFS_SUPER_BACKUP_SMALL_OFF, garbage.data(), garbage.size()), "Write garbage backup failed");
+    BtrfsScrubReport unrecoverable{};
+    TEST_ASSERT(!fs.repair(unrecoverable), "repair() MUST fail when both primary and backup are corrupt");
+    BtrfsFileSystem badMount(dev);
+    TEST_ASSERT(!badMount.mount(), "Corrupt disk must still fail mount after failed repair");
+
+    // IPC over-1MiB payload cap & Win32 OVERLAPPED roundtrip
+    IpcServer srv;
+    TEST_ASSERT(srv.start([](uint32_t cmd, const std::string& req, std::string& resp) -> int {
+        if (cmd == IpcCmdPing) { resp = "OK:" + req; return 0; }
+        return -1;
+    }), "IPC start failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::string ipcResp;
+    TEST_ASSERT(IpcClient::send(IpcCmdPing, "hello", ipcResp) == 0 && ipcResp == "OK:hello", "IPC ping roundtrip failed");
+    std::string huge(MAX_IPC_PAYLOAD_SIZE + 8, 'Z');
+    TEST_ASSERT(IpcClient::send(IpcCmdPing, huge, ipcResp) < 0, "IPC >1MiB request must be rejected");
+    srv.stop();
+
+#ifdef _WIN32
+    // WinFsp 2.1 ABI layout checks + CbReadDirectory accumulator & CbRead EOF & CbWrite ConstrainedIo
+    static_assert(offsetof(_FSP_FILE_SYSTEM, UserContext) == 8);
+    static_assert(offsetof(FSP_FSCTL_VOLUME_PARAMS, FileSystemName) == 424);
+    static_assert(sizeof(FSP_FSCTL_VOLUME_PARAMS) == 504);
+    static_assert(offsetof(FSP_FSCTL_DIR_INFO, FileInfo) == 8);
+    static_assert(offsetof(FSP_FSCTL_DIR_INFO, FileNameBuf) == 104);
+    static_assert(sizeof(FSP_FILE_SYSTEM_INTERFACE) == 64 * sizeof(void*));
+
+    TEST_ASSERT(fs.format(sizeBytes, 4096, 16384, "BridgeTest"), "Reformat for bridge test failed");
+    TEST_ASSERT(fs.createFile("/alpha.txt"), "create alpha.txt failed");
+    std::vector<uint8_t> helloData = {'H', 'e', 'l', 'l', 'o'};
+    TEST_ASSERT(fs.writeFile("/alpha.txt", 0, helloData, written), "write alpha.txt failed");
+
+    WinFspMountSession sess;
+    auto fsPtr = std::make_shared<BtrfsFileSystem>(dev);
+    TEST_ASSERT(fsPtr->mount(), "mount fsPtr failed");
+    TEST_ASSERT(fsPtr->createFile("/alpha.txt"), "create on fsPtr failed");
+    TEST_ASSERT(fsPtr->writeFile("/alpha.txt", 0, helloData, written), "write on fsPtr failed");
+    sess.setFileSystemForTesting(fsPtr, L"BridgeTest");
+
+    FSP_FILE_SYSTEM fakeFs{};
+    fakeFs.UserContext = &sess;
+    BtrfsFileContext dirCtx{};
+    dirCtx.path = "/";
+    dirCtx.isDirectory = true;
+
+    std::vector<uint8_t> enumBuf(4096, 0);
+    ULONG xfer = 0;
+    auto mockAddDirInfo = [](FSP_FSCTL_DIR_INFO* di, PVOID buf, ULONG len, PULONG pXfer) -> BOOLEAN {
+        if (!di) return TRUE;
+        if (*pXfer + di->Size > len) return FALSE;
+        std::memcpy(static_cast<uint8_t*>(buf) + *pXfer, di, di->Size);
+        *pXfer += di->Size;
+        return TRUE;
+    };
+    TEST_ASSERT(WinFspMountSession::ReadDirectoryImpl(&sess, &dirCtx, nullptr, enumBuf.data(),
+                static_cast<ULONG>(enumBuf.size()), &xfer, mockAddDirInfo) == STATUS_SUCCESS,
+                "CbReadDirectory must succeed");
+    TEST_ASSERT(xfer > 0, "CbReadDirectory must accumulate totalTransferred > 0");
+
+    // Verify CbRead returns STATUS_END_OF_FILE at EOF & CbWrite handles ConstrainedIo
+    BtrfsFileContext fileCtx{};
+    fileCtx.path = "/alpha.txt";
+    fileCtx.isDirectory = false;
+    char rbuf[16]{};
+    ULONG readXfer = 0;
+    TEST_ASSERT(WinFspMountSession::CbRead(&fakeFs, &fileCtx, rbuf, 5, 10, &readXfer) == STATUS_END_OF_FILE,
+                "CbRead at EOF must return STATUS_END_OF_FILE");
+
+    char wbuf[] = "WORLD!";
+    ULONG writeXfer = 0;
+    FSP_FSCTL_FILE_INFO fi{};
+    TEST_ASSERT(WinFspMountSession::CbWrite(&fakeFs, &fileCtx, wbuf, 3, 6, FALSE, TRUE, &writeXfer, &fi) == STATUS_SUCCESS,
+                "ConstrainedIo CbWrite must succeed");
+    TEST_ASSERT(writeXfer == 2 && fi.FileSize == 5, "ConstrainedIo must not extend file");
+#endif
+
+    dev->close();
+    std::filesystem::remove(imgPath);
+    std::cout << "    [PASS] All TitanBtrfs hardening regressions verified\n";
+    return true;
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << "TitanBtrfs Clean-Room Verification Suite                \n";
@@ -321,6 +476,7 @@ int main() {
     if (!Test_Directory_Lifecycle()) return 1;
     if (!Test_Scrubbing_And_Self_Healing()) return 1;
     if (!Test_Compression_LZ4_And_RLE()) return 1;
+    if (!Test_Hardening_Regressions()) return 1;
 
     std::cout << "========================================================\n";
     std::cout << "[+] All TitanBtrfs unit tests passed successfully (100% Green)\n";

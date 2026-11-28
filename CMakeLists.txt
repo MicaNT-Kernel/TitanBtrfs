@@ -28,6 +28,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Standalone TitanBtrfs Core Library
 add_library(titanbtrfs_core INTERFACE)
 target_include_directories(titanbtrfs_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if (WIN32)
+    target_link_libraries(titanbtrfs_core INTERFACE advapi32)
+endif()
 
 # Test Suite Executable
 add_executable(titanbtrfs_tests tests/test_btrfs.cpp)
