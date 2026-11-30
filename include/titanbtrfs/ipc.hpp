@@ -571,7 +571,8 @@ private:
                     respHdr.payloadLength = static_cast<uint32_t>(response.size());
 
                     if (::write(clientSock, &respHdr, sizeof(respHdr)) > 0 && !response.empty()) {
-                        (void)::write(clientSock, response.data(), response.size());
+                        const ssize_t ignored = ::write(clientSock, response.data(), response.size());
+                        (void)ignored;
                     }
                 }
             }

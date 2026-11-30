@@ -96,3 +96,75 @@ jobs:
           ./build/titanbtrfs_tests
           ./build/titanbtrfs_format test_vol.img --size 64
           ./build/titanbtrfs_check test_vol.img
+
+  asan-ubsan-interop:
+    name: ASan + UBSan & Real mkfs.btrfs Golden-Image Interop (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain & btrfs-progs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 ninja-build btrfs-progs
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G "Ninja" \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -Wall -Wextra" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan
+
+      - name: Run CTest under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Real Linux mkfs.btrfs Golden-Image Cross-Engine Interop
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+
+          mkdir -p "$WORKDIR/staging/docs" "$WORKDIR/staging/nested/deep"
+          printf 'Hello from real Linux mkfs.btrfs inline extent!\n' > "$WORKDIR/staging/hello.txt"
+          WORKDIR_STAGING="$WORKDIR/staging" python3 -c '
+          import os
+          root = os.environ["WORKDIR_STAGING"]
+          with open(os.path.join(root, "docs", "report.txt"), "wb") as f:
+              f.write((b"TitanBtrfs-Linux-Interop-Line-" + bytes(range(65, 91)) + b"\n") * 256)
+          with open(os.path.join(root, "nested", "deep", "payload.bin"), "wb") as f:
+              f.write(bytes(((i * 37 + 13) & 0xFF) for i in range(65536 + 137)))
+          '
+
+          truncate -s 128M "$WORKDIR/golden_btrfs.img"
+          mkfs.btrfs -L TITAN_GOLDEN -r "$WORKDIR/staging" -f "$WORKDIR/golden_btrfs.img"
+          btrfs check "$WORKDIR/golden_btrfs.img"
+
+          echo "=== Verifying genuine Linux mkfs.btrfs image with TitanBtrfs (ASan+UBSan) ==="
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --subvols --verbose
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --ls /
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --ls /docs
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --ls /nested/deep
+
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --cat /hello.txt > "$WORKDIR/out_hello.txt"
+          cmp "$WORKDIR/staging/hello.txt" "$WORKDIR/out_hello.txt"
+
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --cat /docs/report.txt > "$WORKDIR/out_report.txt"
+          cmp "$WORKDIR/staging/docs/report.txt" "$WORKDIR/out_report.txt"
+
+          ./build-asan/titanbtrfs_check "$WORKDIR/golden_btrfs.img" --cat /nested/deep/payload.bin > "$WORKDIR/out_payload.bin"
+          cmp "$WORKDIR/staging/nested/deep/payload.bin" "$WORKDIR/out_payload.bin"
+
+          echo "[+] All genuine mkfs.btrfs inline & multi-sector extents verified bit-for-bit under ASan+UBSan!"

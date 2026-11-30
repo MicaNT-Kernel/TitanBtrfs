@@ -50,6 +50,8 @@ constexpr uint64_t BTRFS_FS_TREE_OBJECTID       = 5; // Default root subvolume
 constexpr uint64_t BTRFS_ROOT_TREE_DIR_OBJECTID = 6;
 constexpr uint64_t BTRFS_CSUM_TREE_OBJECTID     = 7;
 constexpr uint64_t BTRFS_FIRST_FREE_OBJECTID    = 256;
+constexpr uint64_t BTRFS_LAST_FREE_OBJECTID     = static_cast<uint64_t>(-256LL);
+constexpr uint64_t BTRFS_FIRST_CHUNK_TREE_OBJECTID = 256;
 constexpr uint64_t BTRFS_EXTENT_CSUM_OBJECTID   = static_cast<uint64_t>(-10LL);
 
 // Key Types
@@ -84,11 +86,24 @@ constexpr uint8_t BTRFS_FILE_EXTENT_INLINE   = 0;
 constexpr uint8_t BTRFS_FILE_EXTENT_REG      = 1;
 constexpr uint8_t BTRFS_FILE_EXTENT_PREALLOC = 2;
 
-// Header / Extent / Root Flags
-constexpr uint64_t BTRFS_HEADER_FLAG_WRITTEN    = (1ULL << 0);
-constexpr uint64_t BTRFS_EXTENT_FLAG_DATA       = (1ULL << 0);
-constexpr uint64_t BTRFS_EXTENT_FLAG_TREE_BLOCK = (1ULL << 1);
-constexpr uint64_t BTRFS_ROOT_FLAG_SNAPSHOT     = (1ULL << 1);
+// Header / Extent / Root / Chunk / Incompat Flags
+constexpr uint64_t BTRFS_HEADER_FLAG_WRITTEN            = (1ULL << 0);
+constexpr uint64_t BTRFS_EXTENT_FLAG_DATA               = (1ULL << 0);
+constexpr uint64_t BTRFS_EXTENT_FLAG_TREE_BLOCK         = (1ULL << 1);
+constexpr uint64_t BTRFS_ROOT_FLAG_SNAPSHOT             = (1ULL << 1);
+constexpr uint64_t BTRFS_FEATURE_INCOMPAT_METADATA_UUID = (1ULL << 13);
+
+constexpr uint64_t BTRFS_BLOCK_GROUP_DATA    = (1ULL << 0);
+constexpr uint64_t BTRFS_BLOCK_GROUP_SYSTEM  = (1ULL << 1);
+constexpr uint64_t BTRFS_BLOCK_GROUP_METADATA = (1ULL << 2);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID0   = (1ULL << 3);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID1   = (1ULL << 4);
+constexpr uint64_t BTRFS_BLOCK_GROUP_DUP     = (1ULL << 5);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID10  = (1ULL << 6);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID5   = (1ULL << 7);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID6   = (1ULL << 8);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID1C3 = (1ULL << 9);
+constexpr uint64_t BTRFS_BLOCK_GROUP_RAID1C4 = (1ULL << 10);
 
 // ============================================================================
 // Castagnoli CRC32C Engine
@@ -132,12 +147,26 @@ struct BtrfsDiskKey {
     uint8_t  type{0};
     uint64_t offset{0};
 
-    auto operator<=>(const BtrfsDiskKey& other) const {
-        if (objectid != other.objectid) return objectid <=> other.objectid;
-        if (type != other.type) return type <=> other.type;
-        return offset <=> other.offset;
+    auto operator<=>(const BtrfsDiskKey& other) const noexcept {
+        uint64_t lhsObj = objectid;
+        uint64_t rhsObj = other.objectid;
+        if (lhsObj != rhsObj) return lhsObj <=> rhsObj;
+        uint8_t lhsType = type;
+        uint8_t rhsType = other.type;
+        if (lhsType != rhsType) return lhsType <=> rhsType;
+        uint64_t lhsOff = offset;
+        uint64_t rhsOff = other.offset;
+        return lhsOff <=> rhsOff;
     }
-    bool operator==(const BtrfsDiskKey& other) const = default;
+    bool operator==(const BtrfsDiskKey& other) const noexcept {
+        uint64_t lhsObj = objectid;
+        uint64_t rhsObj = other.objectid;
+        uint8_t lhsType = type;
+        uint8_t rhsType = other.type;
+        uint64_t lhsOff = offset;
+        uint64_t rhsOff = other.offset;
+        return lhsObj == rhsObj && lhsType == rhsType && lhsOff == rhsOff;
+    }
 };
 static_assert(sizeof(BtrfsDiskKey) == 17, "BtrfsDiskKey must be exactly 17 bytes");
 
@@ -221,7 +250,28 @@ struct BtrfsSuperBlock {
     uint8_t  super_roots_and_pad[4096 - 2859]{0}; // Pad superblock to exact 4096-byte Linux Btrfs layout
 };
 static_assert(offsetof(BtrfsSuperBlock, magic) == 0x40, "BtrfsSuperBlock::magic must be at offset 0x40");
+static_assert(offsetof(BtrfsSuperBlock, sys_chunk_array) == 0x32B, "BtrfsSuperBlock::sys_chunk_array must be at offset 0x32B");
 static_assert(sizeof(BtrfsSuperBlock) == 4096, "BtrfsSuperBlock must be exactly 4096 bytes");
+
+struct BtrfsStripe {
+    uint64_t devid{0};
+    uint64_t offset{0};
+    uint8_t  dev_uuid[16]{0};
+};
+static_assert(sizeof(BtrfsStripe) == 32, "BtrfsStripe must be exactly 32 bytes");
+
+struct BtrfsChunkHeader {
+    uint64_t length{0};
+    uint64_t owner{0};
+    uint64_t stripe_len{0};
+    uint64_t type{0};
+    uint32_t io_align{0};
+    uint32_t io_width{0};
+    uint32_t sector_size{0};
+    uint16_t num_stripes{0};
+    uint16_t sub_stripes{0};
+};
+static_assert(sizeof(BtrfsChunkHeader) == 48, "BtrfsChunkHeader must be exactly 48 bytes");
 
 struct BtrfsHeader {
     uint8_t  csum[BTRFS_CSUM_SIZE]{0};
@@ -271,6 +321,7 @@ struct BtrfsRootItem {
     BtrfsDiskKey   drop_progress;
     uint8_t        drop_level{0};
     uint8_t        level{0};
+    uint64_t       generation_v2{0};
     uint8_t        subvol_uuid[16]{0};
     uint8_t        parent_uuid[16]{0};
     uint8_t        received_uuid[16]{0};
@@ -284,6 +335,7 @@ struct BtrfsRootItem {
     BtrfsTimespec  rtime;
     uint64_t       reserved[8]{0};
 };
+static_assert(sizeof(BtrfsRootItem) == 439, "BtrfsRootItem must be exactly 439 bytes");
 
 struct BtrfsRootRef {
     uint64_t dirid{0};
@@ -325,6 +377,7 @@ static_assert(sizeof(BtrfsAllocCursorItem) == 40, "BtrfsAllocCursorItem must be 
 #pragma pack(pop)
 
 constexpr size_t BTRFS_FILE_EXTENT_INLINE_DATA_START = offsetof(BtrfsFileExtentItem, disk_bytenr);
+constexpr size_t BTRFS_ROOT_ITEM_V1_SIZE = offsetof(BtrfsRootItem, generation_v2);
 
 // ============================================================================
 // High-Level File & Subvolume Representations
@@ -389,6 +442,19 @@ private:
         uint8_t  level{0};
     };
 
+    struct ChunkStripeEntry {
+        uint64_t devid{0};
+        uint64_t physOffset{0};
+    };
+
+    struct ChunkMapping {
+        uint64_t logicalStart{0};
+        uint64_t length{0};
+        uint64_t type{0};
+        uint64_t stripeLen{0};
+        std::vector<ChunkStripeEntry> stripes;
+    };
+
     using BTreeItemPair = std::pair<BtrfsDiskKey, std::vector<uint8_t>>;
 
     struct InodeRecord {
@@ -420,8 +486,12 @@ private:
     TreeRootLoc                               extentTreeRoot_{};
     TreeRootLoc                               csumTreeRoot_{};
 
-    // Physical sector byte offset -> Castagnoli CRC32C for regular data extents
+    // Logical sector byte offset -> Castagnoli CRC32C for regular data extents
     std::map<uint64_t, uint32_t>              csumMap_;
+
+    // Logical -> Physical Chunk Tree map (populated from sys_chunk_array & Chunk Tree on Linux Btrfs images;
+    // empty means direct 1:1 identity mapping for native TitanBtrfs-formatted volumes)
+    std::map<uint64_t, ChunkMapping>          chunkMap_;
 
     // Copy-on-Write space allocation state (sorted non-overlapping committed live intervals)
     std::vector<DiskRange>                    committedLiveRanges_;
@@ -501,7 +571,7 @@ public:
             (void)device_->write(BTRFS_SUPER_BACKUP_SMALL_OFF, zeros.data(), zeros.size());
         }
 
-        std::memset(&sb_, 0, sizeof(sb_));
+        sb_ = BtrfsSuperBlock{};
         generateUuid(sb_.fsid);
         generateUuid(sb_.dev_item.uuid);
         std::memcpy(sb_.dev_item.fsid, sb_.fsid, 16);
@@ -546,6 +616,7 @@ public:
         extentTreeRoot_ = {};
         csumTreeRoot_ = {};
         csumMap_.clear();
+        chunkMap_.clear();
         committedLiveRanges_.clear();
         allocCursor_ = BTRFS_DATA_REGION_START;
         nextFreeInode_ = BTRFS_FIRST_FREE_OBJECTID + 1;
@@ -614,13 +685,23 @@ public:
             return false;
         }
 
-        // 2. Verify Chunk Tree if present
+        // 2. Bootstrap Chunk Map from superblock sys_chunk_array and read Chunk Tree if present
+        std::map<uint64_t, ChunkMapping> loadedChunks;
+        if (loadedSb.sys_chunk_array_size > 0) {
+            if (!parseSysChunkArray(loadedSb, loadedChunks)) {
+                return false;
+            }
+        }
+
         std::vector<uint64_t> loadedChunkNodes;
         if (loadedSb.chunk_root != 0) {
             std::vector<BTreeItemPair> chunkItems;
             std::unordered_set<uint64_t> visited;
-            if (!readBTree(loadedSb, loadedSb.chunk_root, BTRFS_CHUNK_TREE_OBJECTID,
+            if (!readBTree(loadedSb, loadedChunks, loadedSb.chunk_root, BTRFS_CHUNK_TREE_OBJECTID,
                            loadedSb.chunk_root_level, chunkItems, loadedChunkNodes, visited)) {
+                return false;
+            }
+            if (!parseChunkTreeItems(chunkItems, loadedChunks)) {
                 return false;
             }
         }
@@ -630,7 +711,7 @@ public:
         std::vector<uint64_t> loadedRootNodes;
         {
             std::unordered_set<uint64_t> visited;
-            if (!readBTree(loadedSb, loadedSb.root, BTRFS_ROOT_TREE_OBJECTID,
+            if (!readBTree(loadedSb, loadedChunks, loadedSb.root, BTRFS_ROOT_TREE_OBJECTID,
                            loadedSb.root_level, rootItems, loadedRootNodes, visited)) {
                 return false;
             }
@@ -646,38 +727,44 @@ public:
         std::map<uint64_t, TreeRootLoc> loadedSubvolRoots;
 
         for (const auto& [key, payload] : rootItems) {
-            if (key.type == BTRFS_ROOT_ITEM_KEY) {
-                if (payload.size() != sizeof(BtrfsRootItem)) return false;
-                BtrfsRootItem ri{};
-                std::memcpy(&ri, payload.data(), sizeof(ri));
-                if (ri.bytenr == 0 || ri.level > BTRFS_MAX_TREE_LEVEL) return false;
+            const uint64_t keyObj = key.objectid;
+            const uint8_t keyType = key.type;
+            const uint64_t keyOff = key.offset;
 
-                if (key.objectid == BTRFS_EXTENT_TREE_OBJECTID) {
-                    loadedExtentRoot = { ri.bytenr, ri.level };
+            if (keyType == BTRFS_ROOT_ITEM_KEY) {
+                BtrfsRootItem ri{};
+                if (!parseRootItemPayload(payload, ri)) return false;
+                const uint64_t riBytenr = ri.bytenr;
+                const uint8_t riLevel = ri.level;
+                if (riBytenr == 0 || riLevel > BTRFS_MAX_TREE_LEVEL) return false;
+
+                if (keyObj == BTRFS_EXTENT_TREE_OBJECTID) {
+                    loadedExtentRoot = { riBytenr, riLevel };
                     hasExtentRoot = true;
-                } else if (key.objectid == BTRFS_CSUM_TREE_OBJECTID) {
-                    loadedCsumRoot = { ri.bytenr, ri.level };
+                } else if (keyObj == BTRFS_CSUM_TREE_OBJECTID) {
+                    loadedCsumRoot = { riBytenr, riLevel };
                     hasCsumRoot = true;
-                } else if (key.objectid == BTRFS_FS_TREE_OBJECTID || key.objectid >= BTRFS_FIRST_FREE_OBJECTID) {
-                    BtrfsSubvolumeInfo& info = loadedSubvols[key.objectid];
-                    info.id = key.objectid;
+                } else if (isSubvolumeObjectId(keyObj)) {
+                    BtrfsSubvolumeInfo& info = loadedSubvols[keyObj];
+                    info.id = keyObj;
                     info.generation = ri.generation;
                     info.bytes_used = ri.bytes_used;
                     info.is_snapshot = ((ri.flags & BTRFS_ROOT_FLAG_SNAPSHOT) != 0) || (ri.stransid != 0);
-                    if (info.name.empty() && key.objectid == BTRFS_FS_TREE_OBJECTID) {
+                    if (info.name.empty() && keyObj == BTRFS_FS_TREE_OBJECTID) {
                         info.name = "@";
                     }
-                    loadedSubvolRoots[key.objectid] = { ri.bytenr, ri.level };
+                    loadedSubvolRoots[keyObj] = { riBytenr, riLevel };
                 }
-            } else if (key.type == BTRFS_ROOT_BACKREF_KEY) {
+            } else if (keyType == BTRFS_ROOT_BACKREF_KEY) {
+                if (!isSubvolumeObjectId(keyObj)) continue;
                 if (payload.size() < sizeof(BtrfsRootRef)) return false;
                 BtrfsRootRef ref{};
                 std::memcpy(&ref, payload.data(), sizeof(ref));
                 if (sizeof(BtrfsRootRef) + ref.name_len != payload.size()) return false;
 
-                BtrfsSubvolumeInfo& info = loadedSubvols[key.objectid];
-                info.id = key.objectid;
-                info.parent_id = key.offset;
+                BtrfsSubvolumeInfo& info = loadedSubvols[keyObj];
+                info.id = keyObj;
+                info.parent_id = keyOff;
                 info.name.assign(reinterpret_cast<const char*>(payload.data() + sizeof(BtrfsRootRef)), ref.name_len);
             }
         }
@@ -703,7 +790,7 @@ public:
         if (hasExtentRoot) {
             std::vector<BTreeItemPair> extentItems;
             std::unordered_set<uint64_t> visited;
-            if (!readBTree(loadedSb, loadedExtentRoot.bytenr, BTRFS_EXTENT_TREE_OBJECTID,
+            if (!readBTree(loadedSb, loadedChunks, loadedExtentRoot.bytenr, BTRFS_EXTENT_TREE_OBJECTID,
                            loadedExtentRoot.level, extentItems, loadedExtentNodes, visited)) {
                 return false;
             }
@@ -711,9 +798,11 @@ public:
                 if (key.type == BTRFS_FREE_SPACE_INFO_KEY && payload.size() == sizeof(BtrfsAllocCursorItem)) {
                     BtrfsAllocCursorItem cursorItem{};
                     std::memcpy(&cursorItem, payload.data(), sizeof(cursorItem));
+                    const uint64_t nextIno = cursorItem.next_free_inode;
+                    const uint64_t nextSub = cursorItem.next_free_subvol_id;
                     loadedAllocCursor = cursorItem.next_alloc_offset;
-                    loadedNextInode = std::max(loadedNextInode, cursorItem.next_free_inode);
-                    loadedNextSubvol = std::max(loadedNextSubvol, cursorItem.next_free_subvol_id);
+                    loadedNextInode = std::max(loadedNextInode, nextIno);
+                    loadedNextSubvol = std::max(loadedNextSubvol, nextSub);
                 }
             }
         }
@@ -724,7 +813,7 @@ public:
         if (hasCsumRoot) {
             std::vector<BTreeItemPair> csumItems;
             std::unordered_set<uint64_t> visited;
-            if (!readBTree(loadedSb, loadedCsumRoot.bytenr, BTRFS_CSUM_TREE_OBJECTID,
+            if (!readBTree(loadedSb, loadedChunks, loadedCsumRoot.bytenr, BTRFS_CSUM_TREE_OBJECTID,
                            loadedCsumRoot.level, csumItems, loadedCsumNodes, visited)) {
                 return false;
             }
@@ -740,8 +829,9 @@ public:
         std::vector<DiskRange> liveRanges;
 
         auto addNodeRanges = [&](const std::vector<uint64_t>& nodes) {
+            const uint32_t ns = loadedSb.nodesize;
             for (uint64_t addr : nodes) {
-                liveRanges.push_back({ addr, addr + loadedSb.nodesize });
+                liveRanges.push_back({ addr, addr + ns });
             }
         };
         addNodeRanges(loadedChunkNodes);
@@ -753,7 +843,7 @@ public:
             std::vector<BTreeItemPair> fsItems;
             std::vector<uint64_t> subNodes;
             std::unordered_set<uint64_t> visited;
-            if (!readBTree(loadedSb, rootLoc.bytenr, subId, rootLoc.level, fsItems, subNodes, visited)) {
+            if (!readBTree(loadedSb, loadedChunks, rootLoc.bytenr, subId, rootLoc.level, fsItems, subNodes, visited)) {
                 return false;
             }
             loadedSubvolNodes[subId] = subNodes;
@@ -766,18 +856,19 @@ public:
             for (const auto& [key, payload] : fsItems) {
                 if (key.type == BTRFS_INODE_ITEM_KEY) {
                     if (payload.size() != sizeof(BtrfsInodeItem)) return false;
+                    const uint64_t objId = key.objectid;
                     InodeRecord rec{};
                     std::memcpy(&rec.item, payload.data(), sizeof(rec.item));
-                    if (key.objectid == BTRFS_FIRST_FREE_OBJECTID) {
+                    if (objId == BTRFS_FIRST_FREE_OBJECTID) {
                         rec.name = "/";
                         rec.parentInode = BTRFS_FIRST_FREE_OBJECTID;
                         dirs[BTRFS_FIRST_FREE_OBJECTID];
                     } else if ((rec.item.mode & 0040000) != 0) {
-                        dirs[key.objectid];
+                        dirs[objId];
                     }
-                    tree[key.objectid] = std::move(rec);
-                    if (key.objectid >= loadedNextInode) {
-                        loadedNextInode = key.objectid + 1;
+                    tree[objId] = std::move(rec);
+                    if (objId >= loadedNextInode) {
+                        loadedNextInode = objId + 1;
                     }
                 }
             }
@@ -790,13 +881,14 @@ public:
             for (const auto& [key, payload] : fsItems) {
                 if (key.type == BTRFS_DIR_INDEX_KEY) {
                     if (payload.size() < sizeof(BtrfsDirItem)) return false;
+                    const uint64_t parentObj = key.objectid;
                     BtrfsDirItem di{};
                     std::memcpy(&di, payload.data(), sizeof(di));
                     if (sizeof(BtrfsDirItem) + di.name_len + di.data_len != payload.size()) return false;
                     if (di.name_len == 0 || di.name_len > BTRFS_MAX_NAME_LEN) return false;
 
                     std::string entryName(reinterpret_cast<const char*>(payload.data() + sizeof(BtrfsDirItem)), di.name_len);
-                    uint64_t childIno = di.location.objectid;
+                    const uint64_t childIno = di.location.objectid;
 
                     BtrfsDirEntry entry;
                     entry.name = entryName;
@@ -807,39 +899,43 @@ public:
                     auto childIt = tree.find(childIno);
                     if (childIt != tree.end()) {
                         childIt->second.name = entryName;
-                        childIt->second.parentInode = key.objectid;
+                        childIt->second.parentInode = parentObj;
                         entry.size = childIt->second.item.size;
                     }
-                    dirs[key.objectid].push_back(std::move(entry));
+                    dirs[parentObj].push_back(std::move(entry));
                 }
             }
 
-            // Pass 3: Extent data items (inline data & disk-backed regular extents)
+            // Pass 3: Extent data items (inline data, regular extents, sparse holes, prealloc)
             for (const auto& [key, payload] : fsItems) {
                 if (key.type == BTRFS_EXTENT_DATA_KEY) {
-                    auto inoIt = tree.find(key.objectid);
+                    const uint64_t objId = key.objectid;
+                    const uint64_t fileOff = key.offset;
+                    auto inoIt = tree.find(objId);
                     if (inoIt == tree.end()) return false;
                     if (payload.size() < BTRFS_FILE_EXTENT_INLINE_DATA_START) return false;
 
                     uint8_t extType = payload[offsetof(BtrfsFileExtentItem, type)];
                     if (extType == BTRFS_FILE_EXTENT_INLINE) {
-                        size_t dataLen = payload.size() - BTRFS_FILE_EXTENT_INLINE_DATA_START;
                         inoIt->second.inlineData.assign(
                             payload.begin() + static_cast<std::ptrdiff_t>(BTRFS_FILE_EXTENT_INLINE_DATA_START),
                             payload.end());
-                        if (inoIt->second.inlineData.size() < inoIt->second.item.size &&
-                            inoIt->second.item.size <= computeMaxInlineSize(loadedSb.sectorsize, loadedSb.nodesize)) {
-                            inoIt->second.inlineData.resize(static_cast<size_t>(inoIt->second.item.size), 0);
+                        const uint64_t inoSize = inoIt->second.item.size;
+                        if (inoIt->second.inlineData.size() < inoSize && inoSize <= loadedSb.nodesize) {
+                            inoIt->second.inlineData.resize(static_cast<size_t>(inoSize), 0);
                         }
-                        (void)dataLen;
-                    } else if (extType == BTRFS_FILE_EXTENT_REG) {
+                    } else if (extType == BTRFS_FILE_EXTENT_REG || extType == BTRFS_FILE_EXTENT_PREALLOC) {
                         if (payload.size() != sizeof(BtrfsFileExtentItem)) return false;
                         BtrfsFileExtentItem ext{};
                         std::memcpy(&ext, payload.data(), sizeof(ext));
-                        if (!validateRegularExtentBounds(loadedSb, ext)) return false;
+                        if (!validateRegularExtentBounds(loadedSb, loadedChunks, ext)) return false;
 
-                        inoIt->second.extents[key.offset] = ext;
-                        liveRanges.push_back({ ext.disk_bytenr, ext.disk_bytenr + ext.disk_num_bytes });
+                        inoIt->second.extents[fileOff] = ext;
+                        const uint64_t dByte = ext.disk_bytenr;
+                        const uint64_t dLen = ext.disk_num_bytes;
+                        if (extType == BTRFS_FILE_EXTENT_REG && dByte != 0 && dLen > 0) {
+                            liveRanges.push_back({ dByte, dByte + dLen });
+                        }
                     } else {
                         return false;
                     }
@@ -871,6 +967,7 @@ public:
         extentTreeRoot_ = loadedExtentRoot;
         csumTreeRoot_ = loadedCsumRoot;
         csumMap_ = std::move(loadedCsums);
+        chunkMap_ = std::move(loadedChunks);
         committedLiveRanges_ = mergeRanges(std::move(liveRanges));
         allocCursor_ = loadedAllocCursor;
         nextFreeInode_ = loadedNextInode;
@@ -1264,7 +1361,8 @@ public:
                 } else {
                     auto extIt = rec.extents.find(chunkOff);
                     if (extIt != rec.extents.end()) {
-                        uint64_t existingReadable = std::min<uint64_t>(extIt->second.disk_num_bytes, chunkLogicalLen);
+                        const uint64_t extDiskLen = extIt->second.disk_num_bytes;
+                        uint64_t existingReadable = std::min<uint64_t>(extDiskLen, chunkLogicalLen);
                         if (existingReadable > 0 &&
                             !readVerifiedExtentSlice(extIt->second, 0, static_cast<size_t>(existingReadable), chunkBuf.data())) {
                             rec = std::move(backupRec);
@@ -1371,31 +1469,44 @@ public:
             return true;
         }
 
-        // Regular disk-backed extents: read from BlockDevice and verify CRC32C on every sector!
-        const uint64_t chunkSize = computeExtentChunkSize(sb_.sectorsize);
+        // Regular disk-backed extents (supporting arbitrary Linux Btrfs extent spans, offsets, prealloc, and sparse holes)
         const uint64_t readEnd = offset + toRead;
         uint64_t cur = offset;
 
         while (cur < readEnd) {
-            uint64_t chunkOff = (cur / chunkSize) * chunkSize;
-            uint64_t inChunkOff = cur - chunkOff;
-            uint64_t step = std::min<uint64_t>(readEnd - cur, chunkSize - inChunkOff);
+            auto nextIt = rec.extents.upper_bound(cur);
+            if (nextIt != rec.extents.begin()) {
+                auto prevIt = std::prev(nextIt);
+                const uint64_t extStart = prevIt->first;
+                const BtrfsFileExtentItem& ext = prevIt->second;
+                const uint8_t extType = ext.type;
+                const uint64_t extDiskBytenr = ext.disk_bytenr;
+                const uint64_t extDiskNumBytes = ext.disk_num_bytes;
+                const uint64_t extOffset = ext.offset;
+                const uint64_t extNumBytes = ext.num_bytes ? uint64_t(ext.num_bytes) : extDiskNumBytes;
+                const uint64_t extEnd = (extNumBytes <= UINT64_MAX - extStart) ? (extStart + extNumBytes) : UINT64_MAX;
 
-            auto extIt = rec.extents.find(chunkOff);
-            if (extIt != rec.extents.end()) {
-                const auto& ext = extIt->second;
-                if (inChunkOff < ext.disk_num_bytes) {
-                    uint64_t diskReadable = std::min<uint64_t>(step, ext.disk_num_bytes - inChunkOff);
-                    if (!readVerifiedExtentSlice(ext, inChunkOff, static_cast<size_t>(diskReadable),
-                                                 data.data() + (cur - offset))) {
-                        data.clear();
-                        bytesRead = 0;
-                        return false;
+                if (cur < extEnd) {
+                    const uint64_t step = std::min<uint64_t>(readEnd - cur, extEnd - cur);
+                    if (extType == BTRFS_FILE_EXTENT_REG && extDiskBytenr != 0 && extDiskNumBytes > 0) {
+                        const uint64_t inExtOff = extOffset + (cur - extStart);
+                        if (inExtOff < extDiskNumBytes) {
+                            const uint64_t diskReadable = std::min<uint64_t>(step, extDiskNumBytes - inExtOff);
+                            if (!readVerifiedExtentSlice(ext, inExtOff, static_cast<size_t>(diskReadable),
+                                                         data.data() + (cur - offset))) {
+                                data.clear();
+                                bytesRead = 0;
+                                return false;
+                            }
+                        }
                     }
+                    // Sparse hole (disk_bytenr == 0) or PREALLOC stays zero-filled
+                    cur += step;
+                    continue;
                 }
             }
-            // Sparse holes / zero-tail regions remain 0
-            cur += step;
+            // Gap before next extent (e.g. Linux Btrfs no-holes sparse region) remains 0
+            cur = (nextIt != rec.extents.end()) ? std::min<uint64_t>(readEnd, nextIt->first) : readEnd;
         }
 
         bytesRead = toRead;
@@ -1673,7 +1784,8 @@ public:
                 std::vector<uint8_t> buf(static_cast<size_t>(newSize), 0);
                 auto extIt = rec.extents.find(0);
                 if (extIt != rec.extents.end()) {
-                    size_t toRead = static_cast<size_t>(std::min<uint64_t>(newSize, extIt->second.disk_num_bytes));
+                    const uint64_t extDiskLen = extIt->second.disk_num_bytes;
+                    size_t toRead = static_cast<size_t>(std::min<uint64_t>(newSize, extDiskLen));
                     if (toRead > 0 && !readVerifiedExtentSlice(extIt->second, 0, toRead, buf.data())) {
                         rec = std::move(backupRec);
                         csumMap_ = std::move(backupCsums);
@@ -1811,9 +1923,11 @@ public:
         // 2. Verify Backup Superblock (0x4000000 on >= 65 MiB volumes, else 0x20000)
         BtrfsSuperBlock backupSb{};
         bool backupValid = false;
+        const uint64_t primaryTotalBytes = primarySb.total_bytes;
+        const uint64_t devTotalBytes = device_->size();
         const uint64_t backupScopeBytes = report.superblockValid
-            ? std::min(primarySb.total_bytes, device_->size())
-            : device_->size();
+            ? std::min<uint64_t>(primaryTotalBytes, devTotalBytes)
+            : devTotalBytes;
         const uint64_t backupOff = selectBackupSuperblockOffset(backupScopeBytes);
         if (backupOff != 0) {
             bool backupReadOk = device_->read(backupOff, &backupSb, sizeof(backupSb));
@@ -1855,13 +1969,26 @@ public:
 
         bool allTreesValid = true;
 
-        // 3. Scrub Chunk Tree
+        // 3. Bootstrap Chunk Map from sys_chunk_array & Scrub Chunk Tree
+        std::map<uint64_t, ChunkMapping> activeChunks;
+        if (activeSb.sys_chunk_array_size > 0) {
+            if (!parseSysChunkArray(activeSb, activeChunks)) {
+                allTreesValid = false;
+                report.checksumErrors++;
+                report.errors.push_back("Malformed sys_chunk_array in Btrfs superblock.");
+            }
+        }
+
         if (activeSb.chunk_root != 0) {
             std::vector<BTreeItemPair> chunkItems;
             std::unordered_set<uint64_t> visited;
-            if (!scrubBTree(activeSb, activeSb.chunk_root, BTRFS_CHUNK_TREE_OBJECTID,
+            if (!scrubBTree(activeSb, activeChunks, activeSb.chunk_root, BTRFS_CHUNK_TREE_OBJECTID,
                             activeSb.chunk_root_level, chunkItems, report, visited)) {
                 allTreesValid = false;
+            } else if (!parseChunkTreeItems(chunkItems, activeChunks)) {
+                allTreesValid = false;
+                report.checksumErrors++;
+                report.errors.push_back("Malformed CHUNK_ITEM record in Chunk Tree.");
             }
         }
 
@@ -1869,7 +1996,7 @@ public:
         std::vector<BTreeItemPair> rootItems;
         {
             std::unordered_set<uint64_t> visited;
-            if (!scrubBTree(activeSb, activeSb.root, BTRFS_ROOT_TREE_OBJECTID,
+            if (!scrubBTree(activeSb, activeChunks, activeSb.root, BTRFS_ROOT_TREE_OBJECTID,
                             activeSb.root_level, rootItems, report, visited)) {
                 allTreesValid = false;
             }
@@ -1883,17 +2010,20 @@ public:
         std::map<uint64_t, TreeRootLoc> subvolTreeRoots;
 
         for (const auto& [key, payload] : rootItems) {
-            if (key.type == BTRFS_ROOT_ITEM_KEY && payload.size() == sizeof(BtrfsRootItem)) {
+            const uint64_t keyObj = key.objectid;
+            if (key.type == BTRFS_ROOT_ITEM_KEY) {
                 BtrfsRootItem ri{};
-                std::memcpy(&ri, payload.data(), sizeof(ri));
-                if (key.objectid == BTRFS_EXTENT_TREE_OBJECTID) {
-                    extentRoot = { ri.bytenr, ri.level };
+                if (!parseRootItemPayload(payload, ri)) continue;
+                const uint64_t riBytenr = ri.bytenr;
+                const uint8_t riLevel = ri.level;
+                if (keyObj == BTRFS_EXTENT_TREE_OBJECTID) {
+                    extentRoot = { riBytenr, riLevel };
                     hasExtentRoot = true;
-                } else if (key.objectid == BTRFS_CSUM_TREE_OBJECTID) {
-                    csumRoot = { ri.bytenr, ri.level };
+                } else if (keyObj == BTRFS_CSUM_TREE_OBJECTID) {
+                    csumRoot = { riBytenr, riLevel };
                     hasCsumRoot = true;
-                } else if (key.objectid == BTRFS_FS_TREE_OBJECTID || key.objectid >= BTRFS_FIRST_FREE_OBJECTID) {
-                    subvolTreeRoots[key.objectid] = { ri.bytenr, ri.level };
+                } else if (isSubvolumeObjectId(keyObj)) {
+                    subvolTreeRoots[keyObj] = { riBytenr, riLevel };
                 }
             }
         }
@@ -1902,7 +2032,7 @@ public:
         if (hasExtentRoot) {
             std::vector<BTreeItemPair> extentItems;
             std::unordered_set<uint64_t> visited;
-            if (!scrubBTree(activeSb, extentRoot.bytenr, BTRFS_EXTENT_TREE_OBJECTID,
+            if (!scrubBTree(activeSb, activeChunks, extentRoot.bytenr, BTRFS_EXTENT_TREE_OBJECTID,
                             extentRoot.level, extentItems, report, visited)) {
                 allTreesValid = false;
             }
@@ -1913,7 +2043,7 @@ public:
         if (hasCsumRoot) {
             std::vector<BTreeItemPair> csumItems;
             std::unordered_set<uint64_t> visited;
-            if (!scrubBTree(activeSb, csumRoot.bytenr, BTRFS_CSUM_TREE_OBJECTID,
+            if (!scrubBTree(activeSb, activeChunks, csumRoot.bytenr, BTRFS_CSUM_TREE_OBJECTID,
                             csumRoot.level, csumItems, report, visited)) {
                 allTreesValid = false;
             }
@@ -1929,7 +2059,7 @@ public:
         for (const auto& [subId, rootLoc] : subvolTreeRoots) {
             std::vector<BTreeItemPair> fsItems;
             std::unordered_set<uint64_t> visited;
-            if (!scrubBTree(activeSb, rootLoc.bytenr, subId, rootLoc.level, fsItems, report, visited)) {
+            if (!scrubBTree(activeSb, activeChunks, rootLoc.bytenr, subId, rootLoc.level, fsItems, report, visited)) {
                 allTreesValid = false;
             }
             for (const auto& [key, payload] : fsItems) {
@@ -1938,12 +2068,17 @@ public:
                     if (extType == BTRFS_FILE_EXTENT_REG) {
                         BtrfsFileExtentItem ext{};
                         std::memcpy(&ext, payload.data(), sizeof(ext));
-                        if (!validateRegularExtentBounds(activeSb, ext)) {
+                        const uint64_t dByte = ext.disk_bytenr;
+                        const uint64_t dLen = ext.disk_num_bytes;
+                        if (dByte == 0 && dLen == 0) {
+                            continue; // Sparse hole descriptor
+                        }
+                        if (!validateRegularExtentBounds(activeSb, activeChunks, ext)) {
                             allTreesValid = false;
                             report.checksumErrors++;
-                            report.errors.push_back("Out-of-bounds regular extent descriptor at " + hexAddr(ext.disk_bytenr) + ".");
+                            report.errors.push_back("Out-of-bounds regular extent descriptor at " + hexAddr(dByte) + ".");
                         } else {
-                            uniqueDataExtents.insert({ ext.disk_bytenr, ext.disk_num_bytes });
+                            uniqueDataExtents.insert({ dByte, dLen });
                         }
                     }
                 }
@@ -1953,18 +2088,13 @@ public:
         report.treeRootsValid = allTreesValid;
 
         // 8. Read & CRC32C-verify EVERY regular file data extent on disk (sector-by-sector)
-        std::vector<uint8_t> sectorBuf(activeSb.sectorsize);
+        const uint32_t sectorSize = activeSb.sectorsize;
+        std::vector<uint8_t> sectorBuf(sectorSize);
         for (const auto& [diskBytenr, diskNumBytes] : uniqueDataExtents) {
-            for (uint64_t rel = 0; rel < diskNumBytes; rel += activeSb.sectorsize) {
+            for (uint64_t rel = 0; rel < diskNumBytes; rel += sectorSize) {
                 uint64_t sectorAddr = diskBytenr + rel;
                 report.totalBlocksScanned += 1;
-                report.totalBytesVerified += activeSb.sectorsize;
-
-                if (!device_->read(sectorAddr, sectorBuf.data(), activeSb.sectorsize)) {
-                    report.checksumErrors++;
-                    report.errors.push_back("Failed to read data extent sector at " + hexAddr(sectorAddr) + ".");
-                    continue;
-                }
+                report.totalBytesVerified += sectorSize;
 
                 auto csumIt = diskCsums.find(sectorAddr);
                 if (csumIt == diskCsums.end()) {
@@ -1973,10 +2103,15 @@ public:
                     continue;
                 }
 
-                uint32_t actualCrc = Crc32c::Calculate(sectorBuf.data(), activeSb.sectorsize);
-                if (actualCrc != csumIt->second) {
+                bool csumMismatch = false;
+                if (!readLogicalSectorWithCsum(activeSb, activeChunks, sectorAddr, csumIt->second, true,
+                                               sectorBuf.data(), csumMismatch)) {
                     report.checksumErrors++;
-                    report.errors.push_back("Data extent CRC32C bit-rot detected at " + hexAddr(sectorAddr) + ".");
+                    if (csumMismatch) {
+                        report.errors.push_back("Data extent CRC32C bit-rot detected at " + hexAddr(sectorAddr) + ".");
+                    } else {
+                        report.errors.push_back("Failed to read data extent sector at " + hexAddr(sectorAddr) + ".");
+                    }
                 }
             }
         }
@@ -2154,14 +2289,260 @@ private:
         return true;
     }
 
-    bool validateRegularExtentBounds(const BtrfsSuperBlock& sb, const BtrfsFileExtentItem& ext) const noexcept {
-        if (ext.type != BTRFS_FILE_EXTENT_REG) return false;
-        if (ext.disk_bytenr < BTRFS_DATA_REGION_START) return false;
-        if (ext.disk_num_bytes == 0 || (ext.disk_num_bytes % sb.sectorsize) != 0) return false;
-        if ((ext.disk_bytenr % sb.sectorsize) != 0) return false;
-        uint64_t limit = std::min(sb.total_bytes, device_ ? device_->size() : sb.total_bytes);
-        if (ext.disk_bytenr > limit || ext.disk_num_bytes > limit - ext.disk_bytenr) return false;
+    static bool isSubvolumeObjectId(uint64_t objId) noexcept {
+        return objId == BTRFS_FS_TREE_OBJECTID ||
+               (objId >= BTRFS_FIRST_FREE_OBJECTID && objId <= BTRFS_LAST_FREE_OBJECTID);
+    }
+
+    static const uint8_t* expectedNodeFsid(const BtrfsSuperBlock& sb) noexcept {
+        const uint64_t incompat = sb.incompat_flags;
+        if ((incompat & BTRFS_FEATURE_INCOMPAT_METADATA_UUID) != 0) {
+            return sb.reserved; // metadata_uuid occupies bytes 0..15 of reserved (offset 0x23B)
+        }
+        return sb.fsid;
+    }
+
+    static bool isAcceptableTreeOwner(uint64_t actualOwner, uint64_t expectedOwner) noexcept {
+        if (actualOwner == expectedOwner) return true;
+        // Linux Btrfs snapshots can share tree nodes owned by their parent subvolume
+        if (isSubvolumeObjectId(expectedOwner) && isSubvolumeObjectId(actualOwner)) {
+            return true;
+        }
+        return false;
+    }
+
+    static bool parseRootItemPayload(const std::vector<uint8_t>& payload, BtrfsRootItem& outRi) noexcept {
+        outRi = BtrfsRootItem{};
+        if (payload.size() == sizeof(BtrfsRootItem)) {
+            std::memcpy(&outRi, payload.data(), sizeof(BtrfsRootItem));
+            return true;
+        }
+        if (payload.size() == BTRFS_ROOT_ITEM_V1_SIZE) {
+            std::memcpy(static_cast<void*>(&outRi), payload.data(), BTRFS_ROOT_ITEM_V1_SIZE);
+            return true;
+        }
+        return false;
+    }
+
+    static bool parseChunkRecord(uint64_t logicalStart, const uint8_t* data, size_t len, ChunkMapping& outChunk) {
+        if (!data || len < sizeof(BtrfsChunkHeader)) return false;
+        BtrfsChunkHeader hdr{};
+        std::memcpy(&hdr, data, sizeof(hdr));
+        const uint16_t numStripes = hdr.num_stripes;
+        if (numStripes == 0 || hdr.length == 0) return false;
+        const size_t needed = sizeof(BtrfsChunkHeader) + static_cast<size_t>(numStripes) * sizeof(BtrfsStripe);
+        if (len < needed) return false;
+
+        ChunkMapping cm{};
+        cm.logicalStart = logicalStart;
+        cm.length = hdr.length;
+        cm.type = hdr.type;
+        cm.stripeLen = hdr.stripe_len;
+        cm.stripes.reserve(numStripes);
+
+        for (uint16_t i = 0; i < numStripes; ++i) {
+            BtrfsStripe stripe{};
+            std::memcpy(&stripe, data + sizeof(BtrfsChunkHeader) + static_cast<size_t>(i) * sizeof(BtrfsStripe),
+                        sizeof(stripe));
+            ChunkStripeEntry entry{};
+            entry.devid = stripe.devid;
+            entry.physOffset = stripe.offset;
+            cm.stripes.push_back(entry);
+        }
+        outChunk = std::move(cm);
         return true;
+    }
+
+    static bool parseSysChunkArray(const BtrfsSuperBlock& sb, std::map<uint64_t, ChunkMapping>& outChunks) {
+        const uint32_t arraySize = sb.sys_chunk_array_size;
+        if (arraySize == 0) return true;
+        if (arraySize > sizeof(sb.sys_chunk_array)) return false;
+
+        size_t pos = 0;
+        while (pos < arraySize) {
+            if (arraySize - pos < sizeof(BtrfsDiskKey) + sizeof(BtrfsChunkHeader)) {
+                return false;
+            }
+            BtrfsDiskKey key{};
+            std::memcpy(&key, sb.sys_chunk_array + pos, sizeof(key));
+            pos += sizeof(key);
+            if (key.type != BTRFS_CHUNK_ITEM_KEY) {
+                return false;
+            }
+            BtrfsChunkHeader hdr{};
+            std::memcpy(&hdr, sb.sys_chunk_array + pos, sizeof(hdr));
+            const uint16_t numStripes = hdr.num_stripes;
+            if (numStripes == 0) return false;
+            const size_t chunkBytes = sizeof(BtrfsChunkHeader) + static_cast<size_t>(numStripes) * sizeof(BtrfsStripe);
+            if (chunkBytes > arraySize - pos) return false;
+
+            const uint64_t logicalStart = key.offset;
+            ChunkMapping cm{};
+            if (!parseChunkRecord(logicalStart, sb.sys_chunk_array + pos, chunkBytes, cm)) {
+                return false;
+            }
+            outChunks[logicalStart] = std::move(cm);
+            pos += chunkBytes;
+        }
+        return true;
+    }
+
+    static bool parseChunkTreeItems(const std::vector<BTreeItemPair>& items,
+                                    std::map<uint64_t, ChunkMapping>& outChunks) {
+        for (const auto& [key, payload] : items) {
+            if (key.type == BTRFS_CHUNK_ITEM_KEY) {
+                const uint64_t logicalStart = key.offset;
+                ChunkMapping cm{};
+                if (!parseChunkRecord(logicalStart, payload.data(), payload.size(), cm)) {
+                    return false;
+                }
+                outChunks[logicalStart] = std::move(cm);
+            }
+        }
+        return true;
+    }
+
+    bool resolveLogicalSpan(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                            uint64_t logicalAddr, uint64_t length,
+                            std::vector<uint64_t>& outPhysCandidates) const {
+        outPhysCandidates.clear();
+        if (!device_ || length == 0) return false;
+        const uint64_t devSize = device_->size();
+        const uint64_t sbTotal = sb.total_bytes;
+
+        if (chunks.empty()) {
+            const uint64_t devLimit = std::min<uint64_t>(sbTotal, devSize);
+            if (logicalAddr < BTRFS_DATA_REGION_START || logicalAddr > devLimit || length > devLimit - logicalAddr) {
+                return false;
+            }
+            outPhysCandidates.push_back(logicalAddr);
+            return true;
+        }
+
+        auto it = chunks.upper_bound(logicalAddr);
+        if (it == chunks.begin()) return false;
+        --it;
+        const ChunkMapping& cm = it->second;
+        if (logicalAddr < cm.logicalStart) return false;
+        const uint64_t rel = logicalAddr - cm.logicalStart;
+        if (rel > cm.length || length > cm.length - rel) return false;
+
+        const uint64_t targetDevid = sb.dev_item.devid;
+        const uint64_t minPhys = BTRFS_SUPER_INFO_OFFSET + sizeof(BtrfsSuperBlock);
+        const bool isMirrorOrSingle = (cm.stripes.size() == 1) ||
+            ((cm.type & (BTRFS_BLOCK_GROUP_DUP | BTRFS_BLOCK_GROUP_RAID1 |
+                         BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4)) != 0);
+
+        if (isMirrorOrSingle) {
+            for (const auto& stripe : cm.stripes) {
+                if (targetDevid == 0 || stripe.devid == targetDevid) {
+                    if (rel <= UINT64_MAX - stripe.physOffset) {
+                        const uint64_t phys = stripe.physOffset + rel;
+                        if (phys >= minPhys && phys <= devSize && length <= devSize - phys) {
+                            outPhysCandidates.push_back(phys);
+                        }
+                    }
+                }
+            }
+        } else if ((cm.type & BTRFS_BLOCK_GROUP_RAID0) != 0 && cm.stripeLen > 0 && !cm.stripes.empty()) {
+            const uint64_t stripeIdx = rel / cm.stripeLen;
+            const uint64_t inStripe = rel % cm.stripeLen;
+            if (inStripe <= cm.stripeLen && length <= cm.stripeLen - inStripe) {
+                const size_t s = static_cast<size_t>(stripeIdx % cm.stripes.size());
+                const uint64_t stripeRow = stripeIdx / cm.stripes.size();
+                const auto& stripe = cm.stripes[s];
+                if (targetDevid == 0 || stripe.devid == targetDevid) {
+                    const uint64_t phys = stripe.physOffset + stripeRow * cm.stripeLen + inStripe;
+                    if (phys >= minPhys && phys <= devSize && length <= devSize - phys) {
+                        outPhysCandidates.push_back(phys);
+                    }
+                }
+            }
+        }
+        return !outPhysCandidates.empty();
+    }
+
+    bool readVerifiedMetadataNode(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                                  uint64_t logicalBytenr, std::vector<uint8_t>& outBuf,
+                                  bool& outBoundsOk, bool& outReadOk) const {
+        outBoundsOk = false;
+        outReadOk = false;
+        const uint32_t nodeSize = sb.nodesize;
+        std::vector<uint64_t> physCandidates;
+        if (!resolveLogicalSpan(sb, chunks, logicalBytenr, nodeSize, physCandidates)) {
+            return false;
+        }
+        outBoundsOk = true;
+        outBuf.resize(nodeSize);
+        std::vector<uint8_t> candidateBuf(nodeSize);
+        bool savedFirst = false;
+
+        for (uint64_t physOff : physCandidates) {
+            if (!device_->read(physOff, candidateBuf.data(), nodeSize)) {
+                continue;
+            }
+            outReadOk = true;
+            if (!savedFirst) {
+                outBuf = candidateBuf;
+                savedFirst = true;
+            }
+            if (verifyNodeChecksum(candidateBuf.data(), nodeSize)) {
+                outBuf = std::move(candidateBuf);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool readLogicalSectorWithCsum(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                                   uint64_t logicalSectorAddr, uint32_t expectedCrc, bool checkCsum,
+                                   uint8_t* outBuf, bool& outCsumMismatch) const {
+        outCsumMismatch = false;
+        const uint32_t sectorSize = sb.sectorsize;
+        std::vector<uint64_t> physCandidates;
+        if (!resolveLogicalSpan(sb, chunks, logicalSectorAddr, sectorSize, physCandidates)) {
+            return false;
+        }
+        std::vector<uint8_t> candBuf(sectorSize);
+        bool anyReadOk = false;
+        for (uint64_t physOff : physCandidates) {
+            if (!device_->read(physOff, candBuf.data(), sectorSize)) {
+                continue;
+            }
+            anyReadOk = true;
+            if (!checkCsum) {
+                std::memcpy(outBuf, candBuf.data(), sectorSize);
+                return true;
+            }
+            uint32_t actualCrc = Crc32c::Calculate(candBuf.data(), sectorSize);
+            if (actualCrc == expectedCrc) {
+                std::memcpy(outBuf, candBuf.data(), sectorSize);
+                return true;
+            }
+        }
+        if (anyReadOk && checkCsum) {
+            outCsumMismatch = true;
+        }
+        return false;
+    }
+
+    bool validateRegularExtentBounds(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                                     const BtrfsFileExtentItem& ext) const {
+        const uint8_t extType = ext.type;
+        if (extType == BTRFS_FILE_EXTENT_PREALLOC) {
+            return true;
+        }
+        if (extType != BTRFS_FILE_EXTENT_REG) return false;
+        const uint64_t dByte = ext.disk_bytenr;
+        const uint64_t dLen = ext.disk_num_bytes;
+        if (dByte == 0 && dLen == 0) {
+            return true; // Explicit sparse hole descriptor
+        }
+        const uint32_t sectorSize = sb.sectorsize;
+        if (dLen == 0 || (dLen % sectorSize) != 0) return false;
+        if ((dByte % sectorSize) != 0) return false;
+        std::vector<uint64_t> physCandidates;
+        return resolveLogicalSpan(sb, chunks, dByte, dLen, physCandidates);
     }
 
     static std::vector<DiskRange> mergeRanges(std::vector<DiskRange> ranges) {
@@ -2191,8 +2572,9 @@ private:
 
     bool allocateSpaceLocked(uint64_t length, uint64_t alignment,
                              std::vector<DiskRange>& txAllocRanges, uint64_t& outOffset) {
-        if (length == 0 || sb_.total_bytes <= BTRFS_DATA_REGION_START) return false;
-        const uint64_t limit = std::min(sb_.total_bytes, device_->size());
+        const uint64_t sbTotal = sb_.total_bytes;
+        if (length == 0 || sbTotal <= BTRFS_DATA_REGION_START) return false;
+        const uint64_t limit = std::min<uint64_t>(sbTotal, device_->size());
         if (length > limit) return false;
 
         std::vector<DiskRange> busy = buildReservedRanges();
@@ -2276,7 +2658,9 @@ private:
     bool readVerifiedExtentSlice(const BtrfsFileExtentItem& ext, uint64_t relOffset,
                                  size_t length, uint8_t* outBuf) const {
         if (!device_ || length == 0) return true;
-        if (relOffset > ext.disk_num_bytes || length > ext.disk_num_bytes - relOffset) return false;
+        const uint64_t dByte = ext.disk_bytenr;
+        const uint64_t dLen = ext.disk_num_bytes;
+        if (relOffset > dLen || length > dLen - relOffset) return false;
 
         const uint32_t sectorSize = sb_.sectorsize;
         const uint64_t firstSectorRel = (relOffset / sectorSize) * sectorSize;
@@ -2284,19 +2668,17 @@ private:
         const uint64_t readBytes = lastSectorEndRel - firstSectorRel;
 
         std::vector<uint8_t> rawBuf(static_cast<size_t>(readBytes));
-        if (!device_->read(ext.disk_bytenr + firstSectorRel, rawBuf.data(), rawBuf.size())) {
-            return false;
-        }
 
-        // Verify Castagnoli CRC32C on every sector read from disk
+        // Read & verify Castagnoli CRC32C on every logical sector (with Chunk Tree logical->physical translation)
         for (uint64_t off = 0; off < readBytes; off += sectorSize) {
-            uint64_t sectorAddr = ext.disk_bytenr + firstSectorRel + off;
-            auto it = csumMap_.find(sectorAddr);
+            const uint64_t logicalSectorAddr = dByte + firstSectorRel + off;
+            auto it = csumMap_.find(logicalSectorAddr);
             if (it == csumMap_.end()) {
                 return false;
             }
-            uint32_t actualCrc = Crc32c::Calculate(rawBuf.data() + off, sectorSize);
-            if (actualCrc != it->second) {
+            bool csumMismatch = false;
+            if (!readLogicalSectorWithCsum(sb_, chunkMap_, logicalSectorAddr, it->second, true,
+                                           rawBuf.data() + off, csumMismatch)) {
                 return false;
             }
         }
@@ -2459,32 +2841,28 @@ private:
         return true;
     }
 
-    bool readBTree(const BtrfsSuperBlock& sb, uint64_t bytenr, uint64_t expectedOwner, uint8_t expectedLevel,
+    bool readBTree(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                   uint64_t bytenr, uint64_t expectedOwner, uint8_t expectedLevel,
                    std::vector<BTreeItemPair>& outItems, std::vector<uint64_t>& outNodes,
                    std::unordered_set<uint64_t>& visited) const {
         if (!device_ || expectedLevel > BTRFS_MAX_TREE_LEVEL) return false;
         const uint32_t nodeSize = sb.nodesize;
-        const uint64_t devLimit = std::min(sb.total_bytes, device_->size());
-        if (bytenr < BTRFS_DATA_REGION_START || bytenr > devLimit || nodeSize > devLimit - bytenr) {
-            return false;
-        }
         if (!visited.insert(bytenr).second) {
             return false; // Cycle detected
         }
 
-        std::vector<uint8_t> nodeBuf(nodeSize);
-        if (!device_->read(bytenr, nodeBuf.data(), nodeSize)) {
-            return false;
-        }
-        if (!verifyNodeChecksum(nodeBuf.data(), nodeSize)) {
+        std::vector<uint8_t> nodeBuf;
+        bool boundsOk = false;
+        bool readOk = false;
+        if (!readVerifiedMetadataNode(sb, chunks, bytenr, nodeBuf, boundsOk, readOk)) {
             return false;
         }
 
         BtrfsHeader hdr{};
         std::memcpy(&hdr, nodeBuf.data(), sizeof(hdr));
-        if (std::memcmp(hdr.fsid, sb.fsid, 16) != 0) return false;
+        if (std::memcmp(hdr.fsid, expectedNodeFsid(sb), 16) != 0) return false;
         if (hdr.bytenr != bytenr) return false;
-        if (hdr.owner != expectedOwner) return false;
+        if (!isAcceptableTreeOwner(hdr.owner, expectedOwner)) return false;
         if (hdr.level != expectedLevel) return false;
 
         outNodes.push_back(bytenr);
@@ -2526,7 +2904,8 @@ private:
             BtrfsKeyPtr kp{};
             std::memcpy(&kp, nodeBuf.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsKeyPtr),
                         sizeof(kp));
-            if (!readBTree(sb, kp.blockptr, expectedOwner, static_cast<uint8_t>(hdr.level - 1),
+            const uint64_t childBlock = kp.blockptr;
+            if (!readBTree(sb, chunks, childBlock, expectedOwner, static_cast<uint8_t>(hdr.level - 1),
                            outItems, outNodes, visited)) {
                 return false;
             }
@@ -2534,7 +2913,8 @@ private:
         return true;
     }
 
-    bool scrubBTree(const BtrfsSuperBlock& sb, uint64_t bytenr, uint64_t expectedOwner, uint8_t expectedLevel,
+    bool scrubBTree(const BtrfsSuperBlock& sb, const std::map<uint64_t, ChunkMapping>& chunks,
+                    uint64_t bytenr, uint64_t expectedOwner, uint8_t expectedLevel,
                     std::vector<BTreeItemPair>& outItems, BtrfsScrubReport& report,
                     std::unordered_set<uint64_t>& visited) const {
         if (!device_ || expectedLevel > BTRFS_MAX_TREE_LEVEL) {
@@ -2543,39 +2923,35 @@ private:
             return false;
         }
         const uint32_t nodeSize = sb.nodesize;
-        const uint64_t devLimit = std::min(sb.total_bytes, device_->size());
-        if (bytenr < BTRFS_DATA_REGION_START || bytenr > devLimit || nodeSize > devLimit - bytenr) {
-            report.checksumErrors++;
-            report.errors.push_back("B-tree node pointer out of device bounds at " + hexAddr(bytenr) + ".");
-            return false;
-        }
         if (!visited.insert(bytenr).second) {
             report.checksumErrors++;
             report.errors.push_back("B-tree cycle detected at " + hexAddr(bytenr) + ".");
             return false;
         }
 
-        std::vector<uint8_t> nodeBuf(nodeSize);
         report.totalBlocksScanned += 1;
         report.totalBytesVerified += nodeSize;
 
-        if (!device_->read(bytenr, nodeBuf.data(), nodeSize)) {
+        std::vector<uint8_t> nodeBuf;
+        bool boundsOk = false;
+        bool readOk = false;
+        if (!readVerifiedMetadataNode(sb, chunks, bytenr, nodeBuf, boundsOk, readOk)) {
             report.checksumErrors++;
-            report.errors.push_back("Failed to read B-tree node at " + hexAddr(bytenr) + ".");
-            return false;
-        }
-
-        if (!verifyNodeChecksum(nodeBuf.data(), nodeSize)) {
-            report.checksumErrors++;
-            report.errors.push_back("B-tree node CRC32C bit-rot detected at " + hexAddr(bytenr) +
-                                    " (owner " + std::to_string(expectedOwner) + ").");
+            if (!boundsOk) {
+                report.errors.push_back("B-tree node pointer out of device/chunk bounds at " + hexAddr(bytenr) + ".");
+            } else if (!readOk) {
+                report.errors.push_back("Failed to read B-tree node at " + hexAddr(bytenr) + ".");
+            } else {
+                report.errors.push_back("B-tree node CRC32C bit-rot detected at " + hexAddr(bytenr) +
+                                        " (owner " + std::to_string(expectedOwner) + ").");
+            }
             return false;
         }
 
         BtrfsHeader hdr{};
         std::memcpy(&hdr, nodeBuf.data(), sizeof(hdr));
-        if (std::memcmp(hdr.fsid, sb.fsid, 16) != 0 || hdr.bytenr != bytenr ||
-            hdr.owner != expectedOwner || hdr.level != expectedLevel) {
+        if (std::memcmp(hdr.fsid, expectedNodeFsid(sb), 16) != 0 || hdr.bytenr != bytenr ||
+            !isAcceptableTreeOwner(hdr.owner, expectedOwner) || hdr.level != expectedLevel) {
             report.checksumErrors++;
             report.errors.push_back("B-tree node header mismatch at " + hexAddr(bytenr) +
                                     " (expected owner " + std::to_string(expectedOwner) + ").");
@@ -2626,7 +3002,8 @@ private:
             BtrfsKeyPtr kp{};
             std::memcpy(&kp, nodeBuf.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsKeyPtr),
                         sizeof(kp));
-            if (!scrubBTree(sb, kp.blockptr, expectedOwner, static_cast<uint8_t>(hdr.level - 1),
+            const uint64_t childBlock = kp.blockptr;
+            if (!scrubBTree(sb, chunks, childBlock, expectedOwner, static_cast<uint8_t>(hdr.level - 1),
                             outItems, report, visited)) {
                 allChildrenOk = false;
             }
@@ -2636,10 +3013,26 @@ private:
 
     bool verifyTreeRootReachable(const BtrfsSuperBlock& sb) const {
         if (sb.root == 0) return false;
+        std::map<uint64_t, ChunkMapping> chunks;
+        if (sb.sys_chunk_array_size > 0 && !parseSysChunkArray(sb, chunks)) {
+            return false;
+        }
+        if (sb.chunk_root != 0) {
+            std::vector<BTreeItemPair> chunkItems;
+            std::vector<uint64_t> chunkNodes;
+            std::unordered_set<uint64_t> visitedChunk;
+            if (!readBTree(sb, chunks, sb.chunk_root, BTRFS_CHUNK_TREE_OBJECTID,
+                           sb.chunk_root_level, chunkItems, chunkNodes, visitedChunk)) {
+                return false;
+            }
+            if (!parseChunkTreeItems(chunkItems, chunks)) {
+                return false;
+            }
+        }
         std::vector<BTreeItemPair> rootItems;
         std::vector<uint64_t> rootNodes;
         std::unordered_set<uint64_t> visited;
-        return readBTree(sb, sb.root, BTRFS_ROOT_TREE_OBJECTID, sb.root_level, rootItems, rootNodes, visited);
+        return readBTree(sb, chunks, sb.root, BTRFS_ROOT_TREE_OBJECTID, sb.root_level, rootItems, rootNodes, visited);
     }
 
     // ------------------------------------------------------------------------
@@ -2782,8 +3175,10 @@ private:
                 (void)ino;
                 for (const auto& [fileOff, ext] : rec.extents) {
                     (void)fileOff;
-                    if (ext.type == BTRFS_FILE_EXTENT_REG && ext.disk_bytenr != 0 && ext.disk_num_bytes > 0) {
-                        refs[{ ext.disk_bytenr, ext.disk_num_bytes }] += 1;
+                    const uint64_t dByte = ext.disk_bytenr;
+                    const uint64_t dLen = ext.disk_num_bytes;
+                    if (ext.type == BTRFS_FILE_EXTENT_REG && dByte != 0 && dLen > 0) {
+                        refs[{ dByte, dLen }] += 1;
                     }
                 }
             }
@@ -2975,6 +3370,7 @@ private:
                 ri.bytenr = loc.bytenr;
                 ri.bytes_used = bytesUsed;
                 ri.level = loc.level;
+                ri.generation_v2 = gen;
                 ri.refs = 1;
                 ri.ctransid = gen;
                 ri.otransid = gen;
@@ -3082,7 +3478,8 @@ private:
         }
 
         // Write verified backup mirror (0x4000000 on >= 65 MiB volumes, else 0x20000 on small volumes)
-        const uint64_t effectiveSize = std::min(sb_.total_bytes, device_->size());
+        const uint64_t sbTotal = sb_.total_bytes;
+        const uint64_t effectiveSize = std::min<uint64_t>(sbTotal, device_->size());
         const uint64_t backupOff = selectBackupSuperblockOffset(effectiveSize);
         if (backupOff != 0) {
             BtrfsSuperBlock backup = sb_;

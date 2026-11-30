@@ -17,10 +17,14 @@ int main(int argc, char* argv[]) {
         std::cout << "Options:\n";
         std::cout << "  --repair, /f      Perform automated self-healing repair on damaged structures\n";
         std::cout << "  --subvols         List all subvolumes and snapshots\n";
+        std::cout << "  --ls <path>       List entries in a directory inside the mounted volume\n";
+        std::cout << "  --cat <path>      Output raw file contents from the mounted volume to stdout\n";
         std::cout << "  --verbose         Display detailed B-tree node statistics\n\n";
         std::cout << "Examples:\n";
         std::cout << "  titanbtrfs_check btrfs_disk.img\n";
         std::cout << "  titanbtrfs_check btrfs_disk.img --subvols\n";
+        std::cout << "  titanbtrfs_check btrfs_disk.img --ls /\n";
+        std::cout << "  titanbtrfs_check btrfs_disk.img --cat /hello.txt\n";
         std::cout << "  titanbtrfs_check \\\\.\\PhysicalDrive2 --repair\n\n";
         return 0;
     }
@@ -29,6 +33,8 @@ int main(int argc, char* argv[]) {
     bool doRepair = false;
     bool showSubvols = false;
     bool verbose = false;
+    std::string lsPath;
+    std::string catPath;
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -38,6 +44,10 @@ int main(int argc, char* argv[]) {
             showSubvols = true;
         } else if (arg == "--verbose" || arg == "-v") {
             verbose = true;
+        } else if (arg == "--ls" && i + 1 < argc) {
+            lsPath = argv[++i];
+        } else if (arg == "--cat" && i + 1 < argc) {
+            catPath = argv[++i];
         }
     }
 
@@ -49,6 +59,46 @@ int main(int argc, char* argv[]) {
     try {
         auto dev = std::make_shared<FileBlockDevice>(devicePath, 0);
         BtrfsFileSystem fs(dev);
+
+        if (!catPath.empty()) {
+            if (!fs.mount()) {
+                std::cerr << "[-] Error: Failed to mount Btrfs image: " << devicePath << "\n";
+                return 1;
+            }
+            BtrfsFileInfo info{};
+            if (!fs.getFileInfo(catPath, info) || info.isDirectory) {
+                std::cerr << "[-] Error: File not found or is a directory: " << catPath << "\n";
+                return 1;
+            }
+            std::vector<uint8_t> data;
+            size_t bytesRead = 0;
+            if (!fs.readFile(catPath, 0, static_cast<size_t>(info.size), data, bytesRead) ||
+                bytesRead != static_cast<size_t>(info.size)) {
+                std::cerr << "[-] Error: Failed to read verified file data: " << catPath << "\n";
+                return 1;
+            }
+            if (!data.empty()) {
+                std::cout.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            }
+            return std::cout.good() ? 0 : 1;
+        }
+
+        if (!lsPath.empty()) {
+            if (!fs.mount()) {
+                std::cerr << "[-] Error: Failed to mount Btrfs image: " << devicePath << "\n";
+                return 1;
+            }
+            std::vector<BtrfsDirEntry> entries;
+            if (!fs.listDirectory(lsPath, entries)) {
+                std::cerr << "[-] Error: Failed to list directory: " << lsPath << "\n";
+                return 1;
+            }
+            for (const auto& entry : entries) {
+                std::cout << ((entry.fileType == BTRFS_FT_DIR) ? "DIR  " : "FILE ")
+                          << std::setw(10) << entry.size << "  " << entry.name << "\n";
+            }
+            return 0;
+        }
 
         std::cout << "[*] Inspecting Btrfs device: " << devicePath << "\n";
 
