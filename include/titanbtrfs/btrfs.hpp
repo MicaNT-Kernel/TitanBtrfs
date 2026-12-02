@@ -663,20 +663,24 @@ public:
         std::lock_guard<std::mutex> lock(fsMutex_);
         if (!device_) return false;
 
-        // 1. Read & CRC32C-verify primary superblock at 0x10000, falling back to backup if damaged
+        // 1. Read & CRC32C-verify primary superblock at 0x10000, falling back to backup if damaged or unreachable
         BtrfsSuperBlock loadedSb{};
         bool foundSb = false;
 
-        if (readValidSuperblockAt(BTRFS_SUPER_INFO_OFFSET, loadedSb)) {
+        if (readValidSuperblockAt(BTRFS_SUPER_INFO_OFFSET, loadedSb) && verifyTreeRootReachable(loadedSb)) {
             foundSb = true;
         } else {
             // Canonical backup superblock at 0x4000000 (when device >= 65 MiB), then small backup at 0x20000
             const uint64_t backupOffsets[] = { BTRFS_SUPER_BACKUP1_OFFSET, BTRFS_SUPER_BACKUP_SMALL_OFF };
             for (uint64_t backupOff : backupOffsets) {
-                if (readValidSuperblockAt(backupOff, loadedSb)) {
-                    loadedSb.bytenr = BTRFS_SUPER_INFO_OFFSET;
-                    foundSb = true;
-                    break;
+                BtrfsSuperBlock candidate{};
+                if (readValidSuperblockAt(backupOff, candidate)) {
+                    candidate.bytenr = BTRFS_SUPER_INFO_OFFSET;
+                    if (verifyTreeRootReachable(candidate)) {
+                        loadedSb = candidate;
+                        foundSb = true;
+                        break;
+                    }
                 }
             }
         }
@@ -867,7 +871,7 @@ public:
                         dirs[objId];
                     }
                     tree[objId] = std::move(rec);
-                    if (objId >= loadedNextInode) {
+                    if (objId < BTRFS_LAST_FREE_OBJECTID && objId >= loadedNextInode) {
                         loadedNextInode = objId + 1;
                     }
                 }
@@ -888,7 +892,9 @@ public:
                     if (di.name_len == 0 || di.name_len > BTRFS_MAX_NAME_LEN) return false;
 
                     std::string entryName(reinterpret_cast<const char*>(payload.data() + sizeof(BtrfsDirItem)), di.name_len);
+                    if (!isValidComponentName(entryName)) return false;
                     const uint64_t childIno = di.location.objectid;
+                    if (childIno == parentObj && parentObj != BTRFS_FIRST_FREE_OBJECTID) return false;
 
                     BtrfsDirEntry entry;
                     entry.name = entryName;
@@ -917,6 +923,7 @@ public:
 
                     uint8_t extType = payload[offsetof(BtrfsFileExtentItem, type)];
                     if (extType == BTRFS_FILE_EXTENT_INLINE) {
+                        if (fileOff != 0) return false;
                         inoIt->second.inlineData.assign(
                             payload.begin() + static_cast<std::ptrdiff_t>(BTRFS_FILE_EXTENT_INLINE_DATA_START),
                             payload.end());
@@ -1004,6 +1011,27 @@ public:
         std::lock_guard<std::mutex> lock(fsMutex_);
         size_t len = ::strnlen(sb_.label, sizeof(sb_.label));
         return std::string(sb_.label, len);
+    }
+    uint64_t getCommittedLiveRangeBytes() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        uint64_t total = 0;
+        for (const auto& r : committedLiveRanges_) {
+            if (r.end > r.start) total += (r.end - r.start);
+        }
+        return total;
+    }
+    size_t getLiveDataExtentCount() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return collectLiveDataExtents().size();
+    }
+    size_t getCsumEntryCount() const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        return csumMap_.size();
+    }
+    uint8_t getSubvolumeTreeLevel(uint64_t subvolId = BTRFS_FS_TREE_OBJECTID) const {
+        std::lock_guard<std::mutex> lock(fsMutex_);
+        auto it = subvolRoots_.find(subvolId);
+        return (it != subvolRoots_.end()) ? it->second.level : 0;
     }
 
     // ------------------------------------------------------------------------
@@ -1311,15 +1339,28 @@ public:
 
         if (newSize <= maxInline) {
             // Keep / store as inline extent inside the FS Tree leaf
-            if (rec.inlineData.size() < newSize) {
+            if (!rec.extents.empty()) {
+                // Hydrate existing regular extent bytes before demoting back to inline
+                std::vector<uint8_t> existingBuf(static_cast<size_t>(newSize), 0);
+                auto extIt = rec.extents.find(0);
+                if (extIt != rec.extents.end() && oldSize > 0) {
+                    const uint64_t extDiskLen = extIt->second.disk_num_bytes;
+                    const size_t toRead = static_cast<size_t>(std::min<uint64_t>({ oldSize, newSize, extDiskLen }));
+                    if (toRead > 0 && !readVerifiedExtentSlice(extIt->second, 0, toRead, existingBuf.data())) {
+                        rec = std::move(backupRec);
+                        csumMap_ = std::move(backupCsums);
+                        allocCursor_ = savedAllocCursor;
+                        return false;
+                    }
+                }
+                rec.inlineData = std::move(existingBuf);
+                rec.extents.clear();
+                csumDirty = true;
+            } else if (rec.inlineData.size() < newSize) {
                 rec.inlineData.resize(static_cast<size_t>(newSize), 0);
             }
             if (!data.empty()) {
                 std::memcpy(rec.inlineData.data() + offset, data.data(), data.size());
-            }
-            if (!rec.extents.empty()) {
-                rec.extents.clear();
-                csumDirty = true;
             }
             rec.item.size = newSize;
             rec.item.nbytes = newSize;
@@ -1489,14 +1530,17 @@ public:
                 if (cur < extEnd) {
                     const uint64_t step = std::min<uint64_t>(readEnd - cur, extEnd - cur);
                     if (extType == BTRFS_FILE_EXTENT_REG && extDiskBytenr != 0 && extDiskNumBytes > 0) {
-                        const uint64_t inExtOff = extOffset + (cur - extStart);
-                        if (inExtOff < extDiskNumBytes) {
-                            const uint64_t diskReadable = std::min<uint64_t>(step, extDiskNumBytes - inExtOff);
-                            if (!readVerifiedExtentSlice(ext, inExtOff, static_cast<size_t>(diskReadable),
-                                                         data.data() + (cur - offset))) {
-                                data.clear();
-                                bytesRead = 0;
-                                return false;
+                        const uint64_t delta = cur - extStart;
+                        if (delta <= UINT64_MAX - extOffset) {
+                            const uint64_t inExtOff = extOffset + delta;
+                            if (inExtOff < extDiskNumBytes) {
+                                const uint64_t diskReadable = std::min<uint64_t>(step, extDiskNumBytes - inExtOff);
+                                if (!readVerifiedExtentSlice(ext, inExtOff, static_cast<size_t>(diskReadable),
+                                                             data.data() + (cur - offset))) {
+                                    data.clear();
+                                    bytesRead = 0;
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -2132,14 +2176,14 @@ public:
         const bool primaryOk = readValidSuperblockAt(BTRFS_SUPER_INFO_OFFSET, primarySb);
         const uint64_t backupOff = selectBackupSuperblockOffset(device_->size());
 
-        if (primaryOk) {
+        if (primaryOk && verifyTreeRootReachable(primarySb)) {
             sb_ = primarySb;
             report.superblockValid = true;
 
             // Also repair a damaged backup superblock from the verified primary if needed
             if (backupOff != 0) {
                 BtrfsSuperBlock backupCheck{};
-                if (!readValidSuperblockAt(backupOff, backupCheck)) {
+                if (!readValidSuperblockAt(backupOff, backupCheck) || !verifyTreeRootReachable(backupCheck)) {
                     BtrfsSuperBlock repairedBackup = primarySb;
                     repairedBackup.bytenr = backupOff;
                     stampSuperblockChecksum(repairedBackup);
@@ -2150,12 +2194,12 @@ public:
                 }
             }
 
-            report.treeRootsValid = verifyTreeRootReachable(sb_);
-            return report.treeRootsValid;
+            report.treeRootsValid = true;
+            return true;
         }
 
-        // Primary superblock is corrupt: NEVER stamp a fresh CRC onto corrupt bytes!
-        // Restore strictly from a verified backup superblock mirror, or fail cleanly.
+        // Primary superblock is corrupt or points to unreachable tree roots:
+        // NEVER stamp a fresh CRC onto corrupt bytes! Restore strictly from a verified backup mirror.
         const uint64_t backupOffsets[] = { BTRFS_SUPER_BACKUP1_OFFSET, BTRFS_SUPER_BACKUP_SMALL_OFF };
         for (uint64_t candidateOff : backupOffsets) {
             BtrfsSuperBlock backupSb{};
@@ -2163,6 +2207,9 @@ public:
                 BtrfsSuperBlock restored = backupSb;
                 restored.bytenr = BTRFS_SUPER_INFO_OFFSET;
                 stampSuperblockChecksum(restored);
+                if (!verifyTreeRootReachable(restored)) {
+                    continue;
+                }
                 if (!device_->write(BTRFS_SUPER_INFO_OFFSET, &restored, sizeof(restored))) {
                     report.errors.push_back("Failed to write restored primary superblock.");
                     return false;
@@ -2171,7 +2218,7 @@ public:
                 sb_ = restored;
                 report.tornWritesFixed = 1;
                 report.superblockValid = true;
-                report.treeRootsValid = verifyTreeRootReachable(sb_);
+                report.treeRootsValid = true;
                 return true;
             }
         }
@@ -2207,7 +2254,9 @@ private:
     static uint64_t alignUp(uint64_t v, uint64_t align) noexcept {
         if (align <= 1) return v;
         uint64_t rem = v % align;
-        return rem == 0 ? v : (v + (align - rem));
+        if (rem == 0) return v;
+        uint64_t add = align - rem;
+        return (v > UINT64_MAX - add) ? UINT64_MAX : (v + add);
     }
 
     static bool isValidComponentName(const std::string& name) noexcept {
@@ -2329,7 +2378,7 @@ private:
         BtrfsChunkHeader hdr{};
         std::memcpy(&hdr, data, sizeof(hdr));
         const uint16_t numStripes = hdr.num_stripes;
-        if (numStripes == 0 || hdr.length == 0) return false;
+        if (numStripes == 0 || hdr.length == 0 || logicalStart > UINT64_MAX - hdr.length) return false;
         const size_t needed = sizeof(BtrfsChunkHeader) + static_cast<size_t>(numStripes) * sizeof(BtrfsStripe);
         if (len < needed) return false;
 
@@ -2452,9 +2501,12 @@ private:
                 const uint64_t stripeRow = stripeIdx / cm.stripes.size();
                 const auto& stripe = cm.stripes[s];
                 if (targetDevid == 0 || stripe.devid == targetDevid) {
-                    const uint64_t phys = stripe.physOffset + stripeRow * cm.stripeLen + inStripe;
-                    if (phys >= minPhys && phys <= devSize && length <= devSize - phys) {
-                        outPhysCandidates.push_back(phys);
+                    const uint64_t rowOff = stripeRow * cm.stripeLen + inStripe;
+                    if (rowOff <= UINT64_MAX - stripe.physOffset) {
+                        const uint64_t phys = stripe.physOffset + rowOff;
+                        if (phys >= minPhys && phys <= devSize && length <= devSize - phys) {
+                            outPhysCandidates.push_back(phys);
+                        }
                     }
                 }
             }
@@ -2541,6 +2593,8 @@ private:
         const uint32_t sectorSize = sb.sectorsize;
         if (dLen == 0 || (dLen % sectorSize) != 0) return false;
         if ((dByte % sectorSize) != 0) return false;
+        if (dByte > UINT64_MAX - dLen) return false;
+        if (ext.compression == 0 && ext.offset > dLen) return false;
         std::vector<uint64_t> physCandidates;
         return resolveLogicalSpan(sb, chunks, dByte, dLen, physCandidates);
     }
@@ -2595,8 +2649,10 @@ private:
                     found = cand;
                     return true;
                 }
-                if (it->end > endLimit) break;
-                cand = alignUp(it->end, alignment);
+                if (it->end >= endLimit) break;
+                uint64_t nextCand = alignUp(it->end, alignment);
+                if (nextCand <= cand) break;
+                cand = nextCand;
             }
             return false;
         };
@@ -3044,10 +3100,14 @@ private:
             if (key.objectid == BTRFS_EXTENT_CSUM_OBJECTID && key.type == BTRFS_EXTENT_CSUM_KEY) {
                 if ((payload.size() % sizeof(uint32_t)) != 0) return false;
                 size_t count = payload.size() / sizeof(uint32_t);
+                const uint64_t secSz = sb.sectorsize;
                 for (size_t i = 0; i < count; ++i) {
+                    if (static_cast<uint64_t>(i) > (UINT64_MAX - key.offset) / secSz) {
+                        return false;
+                    }
                     uint32_t crc = 0;
                     std::memcpy(&crc, payload.data() + i * sizeof(uint32_t), sizeof(uint32_t));
-                    outCsums[key.offset + static_cast<uint64_t>(i) * sb.sectorsize] = crc;
+                    outCsums[key.offset + static_cast<uint64_t>(i) * secSz] = crc;
                 }
             }
         }

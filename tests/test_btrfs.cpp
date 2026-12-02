@@ -320,8 +320,9 @@ bool Test_Hardening_Regressions() {
 
     // 2. LZ4 tiny inputs (< 12B) & bad offset rejection
     for (size_t sz = 0; sz <= 16; ++sz) {
-        std::vector<uint8_t> raw(sz);
-        for (size_t i = 0; i < sz; ++i) raw[i] = static_cast<uint8_t>(0x41 + i);
+        std::vector<uint8_t> raw;
+        raw.reserve(sz);
+        for (size_t i = 0; i < sz; ++i) raw.push_back(static_cast<uint8_t>(0x41 + i));
         std::vector<uint8_t> comp;
         CompressionEngine::CompressLZ4(raw, comp);
         std::vector<uint8_t> decomp(sz, 0xCC);
@@ -972,6 +973,621 @@ bool Test_Backup_Superblock_Recovery_65MiB() {
     return true;
 }
 
+namespace {
+
+class MemoryBlockDevice : public BlockDevice {
+public:
+    MemoryBlockDevice(std::string devPath, uint64_t sizeBytes, uint32_t secSize = 4096)
+        : path_(std::move(devPath)), sectorSize_(secSize ? secSize : 4096),
+          storage_(static_cast<size_t>(sizeBytes), 0) {}
+
+    bool read(uint64_t offset, void* buffer, size_t size) override {
+        if (size == 0) return true;
+        if (!buffer) return false;
+        if (offset > storage_.size() || size > storage_.size() - offset) return false;
+        std::memcpy(buffer, storage_.data() + offset, size);
+        return true;
+    }
+
+    bool write(uint64_t offset, const void* buffer, size_t size) override {
+        if (size == 0) return true;
+        if (!buffer) return false;
+        if (offset > storage_.size() || size > storage_.size() - offset) return false;
+        std::memcpy(storage_.data() + offset, buffer, size);
+        return true;
+    }
+
+    bool flush() override { return true; }
+    uint64_t size() const override { return storage_.size(); }
+    uint32_t sectorSize() const override { return sectorSize_; }
+    const std::string& path() const override { return path_; }
+
+    std::vector<uint8_t>& raw() noexcept { return storage_; }
+
+private:
+    std::string path_;
+    uint32_t sectorSize_{4096};
+    std::vector<uint8_t> storage_;
+};
+
+struct DeterministicRng {
+    uint64_t state;
+    explicit DeterministicRng(uint64_t seed) noexcept : state(seed ? seed : 0x9E3779B97F4A7C15ULL) {}
+    uint64_t next64() noexcept {
+        uint64_t x = state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        return x * 2685821657736338717ULL;
+    }
+    uint32_t next32() noexcept { return static_cast<uint32_t>(next64() >> 32); }
+    uint8_t nextByte() noexcept { return static_cast<uint8_t>(next64() & 0xFFu); }
+};
+
+void stampTestSuperblockCrc(BtrfsSuperBlock& sb) {
+    std::memset(sb.csum, 0, BTRFS_CSUM_SIZE);
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&sb);
+    uint32_t crc = Crc32c::Calculate(p + 0x20, sizeof(BtrfsSuperBlock) - 0x20);
+    std::memcpy(sb.csum, &crc, sizeof(uint32_t));
+}
+
+} // namespace
+
+bool Test_Wave10_CoW_BTree_Stress_And_Extent_Reclamation() {
+    std::cout << "[*] Running Test_Wave10_CoW_BTree_Stress_And_Extent_Reclamation...\n";
+    const std::string imgPath = "test_wave10_cow_stress.img";
+    const uint64_t sizeBytes = 32ULL * 1024ULL * 1024ULL;
+    std::filesystem::remove(imgPath);
+
+    constexpr int kNumDirs = 6;
+    constexpr int kFilesPerDir = 22; // 6 * 22 = 132 files in root subvol + 24 files in @data = 156 files total!
+    constexpr int kRootTotalFiles = kNumDirs * kFilesPerDir;
+    constexpr int kSubvolFiles = 24;
+
+    auto makePayload = [](int id, uint32_t gen, size_t len) {
+        std::vector<uint8_t> buf(len);
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = static_cast<uint8_t>(((i * 37u) + static_cast<uint32_t>(id) * 17u + gen * 53u) & 0xFFu);
+        }
+        return buf;
+    };
+
+    std::map<std::string, std::vector<uint8_t>> expectedRoot;
+    std::map<std::string, std::vector<uint8_t>> expectedSubvol;
+    uint64_t dataSubvolId = 0;
+    uint64_t snapSubvolId = 0;
+    uint64_t baselineEmptyBytesUsed = 0;
+
+    // Session 1: Format with 4 KiB nodeSize to force deep multi-level B-tree splits/merges,
+    // create 156 files across nested directories + subvolumes, overwrite/truncate/delete half.
+    {
+        auto dev = std::make_shared<FileBlockDevice>(imgPath, sizeBytes);
+        BtrfsFileSystem fs(dev);
+        TEST_ASSERT(fs.format(sizeBytes, 4096, 4096, "Wave10Stress"), "4K-node format failed");
+
+        TEST_ASSERT(fs.createDirectory("/stress"), "mkdir /stress failed");
+        for (int d = 0; d < kNumDirs; ++d) {
+            std::string dp = "/stress/d" + std::to_string(d);
+            TEST_ASSERT(fs.createDirectory(dp), "mkdir /stress/dN failed");
+            TEST_ASSERT(fs.createDirectory(dp + "/leaf"), "mkdir /stress/dN/leaf failed");
+        }
+        TEST_ASSERT(fs.createSubvolume("@data", BTRFS_FS_TREE_OBJECTID, &dataSubvolId), "createSubvolume @data failed");
+        TEST_ASSERT(fs.setCurrentSubvolume(dataSubvolId), "switch to @data failed");
+        TEST_ASSERT(fs.createDirectory("/sub"), "mkdir /sub in @data failed");
+        TEST_ASSERT(fs.setCurrentSubvolume(BTRFS_FS_TREE_OBJECTID), "switch to @ failed");
+
+        baselineEmptyBytesUsed = fs.getBytesUsed();
+        TEST_ASSERT(fs.getLiveDataExtentCount() == 0, "Empty stress tree must have 0 live data extents");
+        TEST_ASSERT(fs.getCsumEntryCount() == 0, "Empty stress tree must have 0 csum entries");
+
+        size_t written = 0;
+        // Phase 1: Create 132 files in root subvolume across nested dirs (mix of inline & multi-chunk regular extents)
+        for (int idx = 0; idx < kRootTotalFiles; ++idx) {
+            int d = idx % kNumDirs;
+            std::string path = "/stress/d" + std::to_string(d) + "/leaf/file_" + std::to_string(idx) + ".bin";
+            TEST_ASSERT(fs.createFile(path), "create stress file failed");
+            // Mix: every 3rd file is large (6 KiB .. 44 KiB regular CoW extents), others inline (200B..1000B)
+            size_t len = (idx % 3 == 0)
+                ? (5120u + static_cast<size_t>((idx % 9) * 4321u))
+                : (180u + static_cast<size_t>((idx % 7) * 110u));
+            auto body = makePayload(idx, 1, len);
+            TEST_ASSERT(fs.writeFile(path, 0, body, written) && written == body.size(), "write stress file failed");
+            expectedRoot[path] = std::move(body);
+        }
+
+        // Verify genuine multi-level B-tree split occurred (4 KiB nodes with 132+ files -> level >= 1)
+        TEST_ASSERT(fs.getSubvolumeTreeLevel(BTRFS_FS_TREE_OBJECTID) >= 1,
+                    "132 files on 4 KiB nodes must trigger multi-level B-tree (level >= 1)");
+
+        // Create 24 files in @data subvolume + take CoW snapshot before mutating @data
+        TEST_ASSERT(fs.setCurrentSubvolume(dataSubvolId), "switch to @data failed");
+        for (int i = 0; i < kSubvolFiles; ++i) {
+            std::string path = "/sub/sv_" + std::to_string(i) + ".dat";
+            TEST_ASSERT(fs.createFile(path), "create @data file failed");
+            size_t len = (i % 2 == 0) ? 12288u : 512u;
+            auto body = makePayload(1000 + i, 1, len);
+            TEST_ASSERT(fs.writeFile(path, 0, body, written) && written == body.size(), "write @data file failed");
+            expectedSubvol[path] = std::move(body);
+        }
+        TEST_ASSERT(fs.createSnapshot(dataSubvolId, "@data_snap", &snapSubvolId), "createSnapshot @data_snap failed");
+        std::map<std::string, std::vector<uint8_t>> expectedSnap = expectedSubvol;
+
+        // Mutate half of @data files (CoW diverges from @data_snap!)
+        for (int i = 0; i < kSubvolFiles; i += 2) {
+            std::string path = "/sub/sv_" + std::to_string(i) + ".dat";
+            auto patch = makePayload(2000 + i, 2, 4096);
+            TEST_ASSERT(fs.writeFile(path, 2048, patch, written) && written == patch.size(), "patch @data file failed");
+            std::memcpy(expectedSubvol[path].data() + 2048, patch.data(), patch.size());
+        }
+
+        // Phase 2: In root subvol, overwrite 30 files, truncate 30 files (both regular->inline & partial tail),
+        // and delete half (66 files)!
+        TEST_ASSERT(fs.setCurrentSubvolume(BTRFS_FS_TREE_OBJECTID), "switch back to @ failed");
+        const uint64_t bytesUsedAtPeak = fs.getBytesUsed();
+        const size_t extentsAtPeak = fs.getLiveDataExtentCount();
+        TEST_ASSERT(extentsAtPeak >= 40, "Expected >= 40 regular data extents at peak");
+
+        for (int idx = 0; idx < kRootTotalFiles; ++idx) {
+            int d = idx % kNumDirs;
+            std::string path = "/stress/d" + std::to_string(d) + "/leaf/file_" + std::to_string(idx) + ".bin";
+            if (idx % 2 == 1) {
+                // Delete odd-indexed files (66 files = half!)
+                TEST_ASSERT(fs.deleteFile(path), "delete half stress file failed");
+                expectedRoot.erase(path);
+            } else if (idx % 6 == 0) {
+                // Overwrite large regular extent file with cross-chunk patch
+                auto patch = makePayload(idx, 3, 6000);
+                TEST_ASSERT(fs.writeFile(path, 1500, patch, written) && written == patch.size(), "overwrite stress file failed");
+                auto& exp = expectedRoot[path];
+                if (exp.size() < 7500) exp.resize(7500, 0);
+                std::memcpy(exp.data() + 1500, patch.data(), patch.size());
+            } else if (idx % 6 == 2) {
+                // Promote inline file -> regular extent, then truncate back down to inline!
+                auto big = makePayload(idx, 4, 10000);
+                TEST_ASSERT(fs.writeFile(path, 0, big, written) && written == big.size(), "promote inline->reg failed");
+                TEST_ASSERT(fs.truncateFile(path, 350), "truncate reg->inline failed");
+                big.resize(350);
+                expectedRoot[path] = std::move(big);
+            } else if (idx % 6 == 4) {
+                // Grow inline -> 40 KiB regular extent, then shrink tail mid-sector to 35000 B
+                auto big = makePayload(idx, 5, 40960);
+                TEST_ASSERT(fs.writeFile(path, 0, big, written) && written == big.size(), "grow to 40 KiB failed");
+                TEST_ASSERT(fs.truncateFile(path, 35000), "shrink mid-sector to 35000 B failed");
+                big.resize(35000);
+                expectedRoot[path] = std::move(big);
+            }
+        }
+
+        // Verify strict extent & space reclamation after deleting half
+        TEST_ASSERT(fs.getBytesUsed() == fs.getCommittedLiveRangeBytes(),
+                    "sb_.bytes_used MUST equal exact sum of committedLiveRanges_ (zero leaked blocks)");
+        TEST_ASSERT(fs.getBytesUsed() < bytesUsedAtPeak + (64ULL * 1024ULL * 1024ULL), "bytes_used sanity");
+
+        BtrfsScrubReport s1Report{};
+        TEST_ASSERT(fs.scrub(s1Report) && s1Report.checksumErrors == 0, "Session 1 post-delete scrub must pass clean");
+        dev->close();
+
+        // Session 2: Cold remount, verify surviving files + snapshot isolation, then recreate deleted half!
+        {
+            auto dev2 = std::make_shared<FileBlockDevice>(imgPath, 0);
+            BtrfsFileSystem fs2(dev2);
+            TEST_ASSERT(fs2.mount(), "Cold remount #1 failed");
+            TEST_ASSERT(fs2.getBytesUsed() == fs2.getCommittedLiveRangeBytes(),
+                        "Remount #1 committedLiveRanges_ must equal exact sb_.bytes_used");
+
+            for (const auto& [path, exp] : expectedRoot) {
+                std::vector<uint8_t> rd;
+                size_t nRead = 0;
+                TEST_ASSERT(fs2.readFile(path, 0, exp.size() + 64, rd, nRead), "Read surviving file failed");
+                TEST_ASSERT(nRead == exp.size() && rd == exp, "Surviving file content mismatch after cold remount #1");
+            }
+            for (int idx = 1; idx < kRootTotalFiles; idx += 2) {
+                int d = idx % kNumDirs;
+                std::string path = "/stress/d" + std::to_string(d) + "/leaf/file_" + std::to_string(idx) + ".bin";
+                BtrfsFileInfo fi{};
+                TEST_ASSERT(!fs2.getFileInfo(path, fi), "Deleted file resurrected after cold remount #1");
+            }
+
+            // Verify @data_snap untouched and @data updated
+            TEST_ASSERT(fs2.setCurrentSubvolume(snapSubvolId), "Switch to @data_snap failed");
+            for (const auto& [path, exp] : expectedSnap) {
+                std::vector<uint8_t> rd;
+                size_t nRead = 0;
+                TEST_ASSERT(fs2.readFile(path, 0, exp.size() + 64, rd, nRead) && rd == exp, "@data_snap mismatch");
+            }
+            TEST_ASSERT(fs2.setCurrentSubvolume(dataSubvolId), "Switch to @data failed");
+            for (const auto& [path, exp] : expectedSubvol) {
+                std::vector<uint8_t> rd;
+                size_t nRead = 0;
+                TEST_ASSERT(fs2.readFile(path, 0, exp.size() + 64, rd, nRead) && rd == exp, "@data mismatch");
+            }
+
+            // Phase 3: Recreate all 66 deleted files in root subvol (forces space reuse / wraparound!)
+            TEST_ASSERT(fs2.setCurrentSubvolume(BTRFS_FS_TREE_OBJECTID), "Switch to @ for recreate failed");
+            for (int idx = 1; idx < kRootTotalFiles; idx += 2) {
+                int d = idx % kNumDirs;
+                std::string path = "/stress/d" + std::to_string(d) + "/leaf/file_" + std::to_string(idx) + ".bin";
+                TEST_ASSERT(fs2.createFile(path), "Recreate deleted file failed");
+                size_t len = (idx % 5 == 0) ? 38000u : 700u;
+                auto body = makePayload(idx, 9, len);
+                TEST_ASSERT(fs2.writeFile(path, 0, body, written) && written == body.size(), "Write recreated file failed");
+                expectedRoot[path] = std::move(body);
+            }
+            TEST_ASSERT(fs2.getBytesUsed() == fs2.getCommittedLiveRangeBytes(),
+                        "Post-recreate bytes_used must equal committedLiveRanges_");
+            dev2->close();
+        }
+    }
+
+    // Session 3: Cold remount #2 -> verify all 132 recreated/surviving files + delete ALL files to prove 0 extent leaks!
+    {
+        auto dev3 = std::make_shared<FileBlockDevice>(imgPath, 0);
+        BtrfsFileSystem fs3(dev3);
+        TEST_ASSERT(fs3.mount(), "Cold remount #2 failed");
+
+        BtrfsScrubReport s3Report{};
+        TEST_ASSERT(fs3.scrub(s3Report) && s3Report.checksumErrors == 0, "Cold remount #2 scrub must be 100% clean");
+
+        for (const auto& [path, exp] : expectedRoot) {
+            std::vector<uint8_t> rd;
+            size_t nRead = 0;
+            TEST_ASSERT(fs3.readFile(path, 0, exp.size() + 64, rd, nRead), "Remount #2 read failed");
+            TEST_ASSERT(nRead == exp.size() && rd == exp, "Remount #2 content mismatch");
+        }
+
+        // Delete every file in @, @data, and @data_snap -> liveDataExtentCount & csumEntryCount MUST hit 0!
+        for (const auto& [path, _] : expectedRoot) {
+            (void)_;
+            TEST_ASSERT(fs3.deleteFile(path), "Cleanup delete in @ failed");
+        }
+        TEST_ASSERT(fs3.setCurrentSubvolume(dataSubvolId), "Switch to @data for cleanup failed");
+        for (const auto& [path, _] : expectedSubvol) {
+            (void)_;
+            TEST_ASSERT(fs3.deleteFile(path), "Cleanup delete in @data failed");
+        }
+        TEST_ASSERT(fs3.setCurrentSubvolume(snapSubvolId), "Switch to @data_snap for cleanup failed");
+        for (int i = 0; i < kSubvolFiles; ++i) {
+            std::string path = "/sub/sv_" + std::to_string(i) + ".dat";
+            TEST_ASSERT(fs3.deleteFile(path), "Cleanup delete in @data_snap failed");
+        }
+
+        TEST_ASSERT(fs3.getLiveDataExtentCount() == 0, "ZERO live data extents must remain after deleting all files");
+        TEST_ASSERT(fs3.getCsumEntryCount() == 0, "ZERO csum entries must remain after deleting all files");
+        TEST_ASSERT(fs3.getBytesUsed() == fs3.getCommittedLiveRangeBytes(),
+                    "Post-cleanup bytes_used must equal committedLiveRanges_");
+        // Empty volume with 3 subvols (@, @data, @data_snap) only holds metadata tree roots (1 node per tree)
+        TEST_ASSERT(fs3.getBytesUsed() <= baselineEmptyBytesUsed + (2ULL * 4096ULL),
+                    "All data and split-tree metadata blocks must be 100% reclaimed with zero leaks");
+
+        BtrfsScrubReport finalScrub{};
+        TEST_ASSERT(fs3.scrub(finalScrub) && finalScrub.checksumErrors == 0, "Final empty-reclaimed scrub must pass");
+        dev3->close();
+    }
+
+    std::filesystem::remove(imgPath);
+    std::cout << "    [PASS] Wave-10 CoW B-tree split/merge/delete & zero-leak extent reclamation verified across 156 files\n";
+    return true;
+}
+
+bool Test_Wave10_Malformed_ChunkTree_Superblock_Fuzz_And_Failover() {
+    std::cout << "[*] Running Test_Wave10_Malformed_ChunkTree_Superblock_Fuzz_And_Failover...\n";
+    DeterministicRng rng(0xB74F510A2026ULL);
+
+    // Build a valid 16 MiB golden baseline image in memory for targeted structured mutation
+    constexpr uint64_t kFuzzVolSize = 16ULL * 1024ULL * 1024ULL;
+    auto goldenDev = std::make_shared<MemoryBlockDevice>("golden_fuzz_base", kFuzzVolSize, 4096);
+    {
+        BtrfsFileSystem baseFs(goldenDev);
+        TEST_ASSERT(baseFs.format(kFuzzVolSize, 4096, 16384, "FuzzBase"), "Baseline format failed");
+        TEST_ASSERT(baseFs.createDirectory("/dir"), "Baseline mkdir failed");
+        TEST_ASSERT(baseFs.createFile("/dir/inline.txt"), "Baseline create inline failed");
+        TEST_ASSERT(baseFs.createFile("/dir/regular.bin"), "Baseline create regular failed");
+        size_t written = 0;
+        std::vector<uint8_t> smallData(128, 0x42);
+        std::vector<uint8_t> regData(16384, 0x5A);
+        TEST_ASSERT(baseFs.writeFile("/dir/inline.txt", 0, smallData, written), "Baseline write inline failed");
+        TEST_ASSERT(baseFs.writeFile("/dir/regular.bin", 0, regData, written), "Baseline write regular failed");
+    }
+
+    // Locate golden Root Tree & FS Tree & Chunk Tree addresses from valid superblock
+    BtrfsSuperBlock goldenSb{};
+    TEST_ASSERT(goldenDev->read(BTRFS_SUPER_INFO_OFFSET, &goldenSb, sizeof(goldenSb)), "Read golden SB failed");
+    const uint64_t goldenRootOff = goldenSb.root;
+    const uint64_t goldenChunkOff = goldenSb.chunk_root;
+    uint64_t goldenFsLeafOff = 0;
+    {
+        std::vector<uint8_t> rbuf(goldenSb.nodesize);
+        TEST_ASSERT(goldenDev->read(goldenRootOff, rbuf.data(), rbuf.size()), "Read golden root leaf failed");
+        BtrfsHeader rh{};
+        std::memcpy(&rh, rbuf.data(), sizeof(rh));
+        for (uint32_t i = 0; i < rh.nritems; ++i) {
+            BtrfsItem it{};
+            std::memcpy(&it, rbuf.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsItem), sizeof(it));
+            if (it.key.objectid == BTRFS_FS_TREE_OBJECTID && it.key.type == BTRFS_ROOT_ITEM_KEY) {
+                BtrfsRootItem ri{};
+                std::memcpy(&ri, rbuf.data() + sizeof(BtrfsHeader) + it.offset, sizeof(ri));
+                goldenFsLeafOff = ri.bytenr;
+                break;
+            }
+        }
+    }
+    TEST_ASSERT(goldenFsLeafOff >= BTRFS_DATA_REGION_START, "Failed to locate golden FS leaf");
+
+    // 1. 240+ deterministic PRNG fuzz iterations covering:
+    //    - Raw & CRC32C-stamped Superblock fuzzing
+    //    - sys_chunk_array & Chunk Tree CHUNK_ITEM fuzzing (including logicalStart+length & RAID0 overflow traps)
+    //    - CRC32C-stamped B-tree node header / item table / inline & regular extent / inode / dir fuzzing
+    //    Must NEVER crash, OOB, overflow, hang, or trigger ASan/UBSan/LSan!
+    auto fuzzDev = std::make_shared<MemoryBlockDevice>("fuzz_scratch", kFuzzVolSize, 4096);
+    for (int iter = 0; iter < 240; ++iter) {
+        fuzzDev->raw() = goldenDev->raw();
+        const int mode = iter % 6;
+
+        if (mode == 0) {
+            // Completely random primary & backup superblock bytes (raw un-checksummed + stamped variants)
+            BtrfsSuperBlock badSb{};
+            auto* sbBytes = reinterpret_cast<uint8_t*>(&badSb);
+            for (size_t i = 0; i < sizeof(badSb); ++i) sbBytes[i] = rng.nextByte();
+            if (iter & 1) {
+                std::memcpy(badSb.magic, BTRFS_MAGIC_STR, 8);
+                badSb.bytenr = BTRFS_SUPER_INFO_OFFSET;
+                badSb.csum_type = 0;
+                stampTestSuperblockCrc(badSb);
+            }
+            fuzzDev->write(BTRFS_SUPER_INFO_OFFSET, &badSb, sizeof(badSb));
+            fuzzDev->write(BTRFS_SUPER_BACKUP_SMALL_OFF, &badSb, sizeof(badSb));
+        } else if (mode == 1) {
+            // Targeted CRC32C-stamped sys_chunk_array fuzzing (overflowing logicalStart, 0 stripes, RAID0 stripeLen=0/huge physOffset, truncated entries)
+            BtrfsSuperBlock sb = goldenSb;
+            const int subCase = (iter / 6) % 5;
+            if (subCase == 0) {
+                sb.sys_chunk_array_size = 2049 + (rng.next32() % 4096); // > sizeof(sys_chunk_array)
+            } else if (subCase == 1) {
+                // Logical range wraparound: logicalStart = UINT64_MAX - 0x8000, length = 0x20000
+                BtrfsDiskKey k{ BTRFS_FIRST_CHUNK_TREE_OBJECTID, BTRFS_CHUNK_ITEM_KEY, UINT64_MAX - 0x8000ULL };
+                BtrfsChunkHeader ch{};
+                ch.length = 0x20000ULL;
+                ch.stripe_len = 65536;
+                ch.type = BTRFS_BLOCK_GROUP_SYSTEM;
+                ch.num_stripes = 1;
+                BtrfsStripe st{};
+                st.devid = 1;
+                st.offset = BTRFS_DATA_REGION_START;
+                size_t p = 0;
+                std::memcpy(sb.sys_chunk_array + p, &k, sizeof(k)); p += sizeof(k);
+                std::memcpy(sb.sys_chunk_array + p, &ch, sizeof(ch)); p += sizeof(ch);
+                std::memcpy(sb.sys_chunk_array + p, &st, sizeof(st)); p += sizeof(st);
+                sb.sys_chunk_array_size = static_cast<uint32_t>(p);
+                sb.root = UINT64_MAX - 0x8000ULL;
+            } else if (subCase == 2) {
+                // RAID0 physical offset wraparound trap
+                BtrfsDiskKey k{ BTRFS_FIRST_CHUNK_TREE_OBJECTID, BTRFS_CHUNK_ITEM_KEY, BTRFS_DATA_REGION_START };
+                BtrfsChunkHeader ch{};
+                ch.length = 0x100000ULL;
+                ch.stripe_len = 4096;
+                ch.type = BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_RAID0;
+                ch.num_stripes = 2;
+                BtrfsStripe st0{}, st1{};
+                st0.devid = 1; st0.offset = UINT64_MAX - 4096ULL;
+                st1.devid = 1; st1.offset = UINT64_MAX - 4096ULL;
+                size_t p = 0;
+                std::memcpy(sb.sys_chunk_array + p, &k, sizeof(k)); p += sizeof(k);
+                std::memcpy(sb.sys_chunk_array + p, &ch, sizeof(ch)); p += sizeof(ch);
+                std::memcpy(sb.sys_chunk_array + p, &st0, sizeof(st0)); p += sizeof(st0);
+                std::memcpy(sb.sys_chunk_array + p, &st1, sizeof(st1)); p += sizeof(st1);
+                sb.sys_chunk_array_size = static_cast<uint32_t>(p);
+            } else if (subCase == 3) {
+                // Truncated sys_chunk_array with num_stripes > remaining bytes
+                BtrfsDiskKey k{ BTRFS_FIRST_CHUNK_TREE_OBJECTID, BTRFS_CHUNK_ITEM_KEY, BTRFS_DATA_REGION_START };
+                BtrfsChunkHeader ch{};
+                ch.length = 65536;
+                ch.num_stripes = 100;
+                std::memcpy(sb.sys_chunk_array, &k, sizeof(k));
+                std::memcpy(sb.sys_chunk_array + sizeof(k), &ch, sizeof(ch));
+                sb.sys_chunk_array_size = sizeof(k) + sizeof(ch) + 16;
+            } else {
+                // Random sys_chunk_array bytes with valid length
+                sb.sys_chunk_array_size = 1u + (rng.next32() % 512u);
+                for (uint32_t b = 0; b < sb.sys_chunk_array_size; ++b) {
+                    sb.sys_chunk_array[b] = rng.nextByte();
+                }
+            }
+            stampTestSuperblockCrc(sb);
+            fuzzDev->write(BTRFS_SUPER_INFO_OFFSET, &sb, sizeof(sb));
+            // Also mirror to backup so mount doesn't just bypass the fuzzed primary
+            BtrfsSuperBlock bak = sb;
+            bak.bytenr = BTRFS_SUPER_BACKUP_SMALL_OFF;
+            stampTestSuperblockCrc(bak);
+            fuzzDev->write(BTRFS_SUPER_BACKUP_SMALL_OFF, &bak, sizeof(bak));
+        } else if (mode == 2) {
+            // CRC32C-stamped malformed Chunk Tree leaf with fuzzed CHUNK_ITEM records
+            std::vector<uint8_t> cnode(goldenSb.nodesize, 0);
+            fuzzDev->read(goldenChunkOff, cnode.data(), cnode.size());
+            BtrfsHeader hdr{};
+            std::memcpy(&hdr, cnode.data(), sizeof(hdr));
+            const uint32_t cap = goldenSb.nodesize - static_cast<uint32_t>(sizeof(BtrfsHeader));
+            hdr.nritems = 1;
+            BtrfsItem item{};
+            item.key = { BTRFS_FIRST_CHUNK_TREE_OBJECTID, BTRFS_CHUNK_ITEM_KEY, rng.next64() };
+            const uint32_t payLen = 1u + (rng.next32() % 256u);
+            item.size = payLen;
+            item.offset = cap - payLen;
+            std::memcpy(cnode.data() + sizeof(BtrfsHeader), &item, sizeof(item));
+            for (uint32_t b = 0; b < payLen; ++b) {
+                cnode[sizeof(BtrfsHeader) + item.offset + b] = rng.nextByte();
+            }
+            std::memcpy(cnode.data(), &hdr, sizeof(hdr));
+            BtrfsFileSystem::stampNodeChecksum(cnode.data(), goldenSb.nodesize);
+            fuzzDev->write(goldenChunkOff, cnode.data(), cnode.size());
+        } else if (mode == 3) {
+            // CRC32C-stamped malformed B-tree node header (cycles, bad level, huge nritems, OOB item offsets/sizes, unsorted keys)
+            std::vector<uint8_t> node(goldenSb.nodesize);
+            fuzzDev->read(goldenRootOff, node.data(), node.size());
+            BtrfsHeader hdr{};
+            std::memcpy(&hdr, node.data(), sizeof(hdr));
+            const int subCase = (iter / 6) % 5;
+            if (subCase == 0) {
+                hdr.nritems = 0xFFFFFFFFu;
+            } else if (subCase == 1) {
+                // Interior node pointing back to itself (cycle!)
+                hdr.level = 1;
+                hdr.nritems = 1;
+                BtrfsKeyPtr kp{};
+                kp.blockptr = goldenRootOff;
+                std::memcpy(node.data() + sizeof(BtrfsHeader), &kp, sizeof(kp));
+                BtrfsSuperBlock sb = goldenSb;
+                sb.root_level = 1;
+                stampTestSuperblockCrc(sb);
+                fuzzDev->write(BTRFS_SUPER_INFO_OFFSET, &sb, sizeof(sb));
+                BtrfsSuperBlock bak = sb;
+                bak.bytenr = BTRFS_SUPER_BACKUP_SMALL_OFF;
+                stampTestSuperblockCrc(bak);
+                fuzzDev->write(BTRFS_SUPER_BACKUP_SMALL_OFF, &bak, sizeof(bak));
+            } else if (subCase == 2) {
+                // Corrupt BtrfsItem offset/size beyond leafDataCap
+                BtrfsItem it{};
+                std::memcpy(&it, node.data() + sizeof(BtrfsHeader), sizeof(it));
+                it.offset = 0xFFFFFF00u;
+                it.size = 0x200u;
+                std::memcpy(node.data() + sizeof(BtrfsHeader), &it, sizeof(it));
+            } else if (subCase == 3) {
+                // Duplicate/unsorted keys in leaf
+                if (hdr.nritems >= 2) {
+                    BtrfsItem it0{};
+                    std::memcpy(&it0, node.data() + sizeof(BtrfsHeader), sizeof(it0));
+                    std::memcpy(node.data() + sizeof(BtrfsHeader) + sizeof(BtrfsItem), &it0, sizeof(it0));
+                }
+            } else {
+                // Flip random bytes inside payload area & re-stamp CRC32C
+                for (int k = 0; k < 16; ++k) {
+                    size_t idx = sizeof(BtrfsHeader) + (rng.next32() % (goldenSb.nodesize - sizeof(BtrfsHeader)));
+                    node[idx] ^= rng.nextByte();
+                }
+            }
+            std::memcpy(node.data(), &hdr, sizeof(hdr));
+            BtrfsFileSystem::stampNodeChecksum(node.data(), goldenSb.nodesize);
+            fuzzDev->write(goldenRootOff, node.data(), node.size());
+        } else if (mode == 4) {
+            // CRC32C-stamped malformed FS Tree leaf: fuzzed inline/regular extents, UINT64_MAX inode/extent offsets
+            std::vector<uint8_t> fsNode(goldenSb.nodesize);
+            fuzzDev->read(goldenFsLeafOff, fsNode.data(), fsNode.size());
+            BtrfsHeader hdr{};
+            std::memcpy(&hdr, fsNode.data(), sizeof(hdr));
+            const int subCase = (iter / 6) % 4;
+            for (uint32_t i = 0; i < hdr.nritems; ++i) {
+                BtrfsItem it{};
+                std::memcpy(&it, fsNode.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsItem), sizeof(it));
+                if (subCase == 0 && it.key.type == BTRFS_EXTENT_DATA_KEY && it.size == sizeof(BtrfsFileExtentItem)) {
+                    // Corrupt regular extent with huge disk_bytenr / offset overflow
+                    BtrfsFileExtentItem ext{};
+                    std::memcpy(&ext, fsNode.data() + sizeof(BtrfsHeader) + it.offset, sizeof(ext));
+                    ext.disk_bytenr = UINT64_MAX - 4095ULL;
+                    ext.disk_num_bytes = 8192;
+                    ext.offset = UINT64_MAX - 16ULL;
+                    std::memcpy(fsNode.data() + sizeof(BtrfsHeader) + it.offset, &ext, sizeof(ext));
+                } else if (subCase == 1 && it.key.type == BTRFS_EXTENT_DATA_KEY && it.size >= BTRFS_FILE_EXTENT_INLINE_DATA_START) {
+                    // Corrupt inline extent type or non-zero file offset
+                    if (iter & 2) {
+                        it.key.offset = 4096;
+                        std::memcpy(fsNode.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsItem), &it, sizeof(it));
+                    } else {
+                        fsNode[sizeof(BtrfsHeader) + it.offset + offsetof(BtrfsFileExtentItem, type)] = 99;
+                    }
+                } else if (subCase == 2 && it.key.type == BTRFS_INODE_ITEM_KEY && i + 1 == hdr.nritems) {
+                    // Inode objectid = UINT64_MAX wraparound trap
+                    it.key.objectid = UINT64_MAX;
+                    std::memcpy(fsNode.data() + sizeof(BtrfsHeader) + static_cast<size_t>(i) * sizeof(BtrfsItem), &it, sizeof(it));
+                } else if (subCase == 3 && it.size > 0) {
+                    size_t flip = rng.next32() % it.size;
+                    fsNode[sizeof(BtrfsHeader) + it.offset + flip] ^= static_cast<uint8_t>(1u + (rng.nextByte() % 254u));
+                }
+            }
+            BtrfsFileSystem::stampNodeChecksum(fsNode.data(), goldenSb.nodesize);
+            fuzzDev->write(goldenFsLeafOff, fsNode.data(), fsNode.size());
+        } else {
+            // CompressionEngine LZ4 / RLE fuzzing on arbitrary deterministic PRNG buffers
+            const size_t srcLen = rng.next32() % 256u;
+            const size_t dstLen = rng.next32() % 512u;
+            std::vector<uint8_t> src(srcLen), dst(dstLen, 0);
+            for (auto& b : src) b = rng.nextByte();
+            (void)CompressionEngine::DecompressLZ4(src, dst);
+            (void)CompressionEngine::DecompressRLE(src, dst);
+            continue;
+        }
+
+        // Exercise mount(), scrub(), and readFile() against fuzzed disk image: must NEVER crash/UB/leak!
+        BtrfsFileSystem probeFs(fuzzDev);
+        if (probeFs.mount()) {
+            std::vector<uint8_t> tmp;
+            size_t br = 0;
+            (void)probeFs.readFile("/dir/inline.txt", 0, 4096, tmp, br);
+            (void)probeFs.readFile("/dir/regular.bin", 0, 32768, tmp, br);
+        }
+        BtrfsScrubReport fuzzScrub{};
+        (void)probeFs.scrub(fuzzScrub);
+    }
+
+    // 2. Primary Superblock (0x10000) Failover & Repair across MULTIPLE corruption modes on BOTH 32 MiB & 66 MiB volumes!
+    const uint64_t volSizes[2] = { 32ULL * 1024ULL * 1024ULL, 66ULL * 1024ULL * 1024ULL };
+    for (int v = 0; v < 2; ++v) {
+        auto dev = std::make_shared<MemoryBlockDevice>("failover_vol_" + std::to_string(v), volSizes[v], 4096);
+        BtrfsFileSystem fs(dev);
+        TEST_ASSERT(fs.format(volSizes[v], 4096, 16384, "FailoverTest"), "Failover format failed");
+        TEST_ASSERT(fs.createFile("/anchor.bin"), "Create /anchor.bin failed");
+        std::vector<uint8_t> anchor(40960);
+        for (size_t i = 0; i < anchor.size(); ++i) anchor[i] = static_cast<uint8_t>((i * 43u + 7u) & 0xFFu);
+        size_t written = 0;
+        TEST_ASSERT(fs.writeFile("/anchor.bin", 0, anchor, written) && written == anchor.size(), "Write /anchor.bin failed");
+
+        // Test 3 distinct Primary SB corruption types: (0) zeroed, (1) random garbage, (2) valid CRC32C with corrupt root pointer!
+        for (int corruptKind = 0; corruptKind < 3; ++corruptKind) {
+            BtrfsSuperBlock origSb{};
+            TEST_ASSERT(dev->read(BTRFS_SUPER_INFO_OFFSET, &origSb, sizeof(origSb)), "Read orig SB failed");
+
+            if (corruptKind == 0) {
+                std::vector<uint8_t> zeros(sizeof(BtrfsSuperBlock), 0);
+                TEST_ASSERT(dev->write(BTRFS_SUPER_INFO_OFFSET, zeros.data(), zeros.size()), "Zero primary SB failed");
+            } else if (corruptKind == 1) {
+                std::vector<uint8_t> trash(sizeof(BtrfsSuperBlock), 0xE7);
+                TEST_ASSERT(dev->write(BTRFS_SUPER_INFO_OFFSET, trash.data(), trash.size()), "Trash primary SB failed");
+            } else {
+                // Valid CRC32C and valid geometry, but bogus unreachable root pointer!
+                BtrfsSuperBlock spoofSb = origSb;
+                spoofSb.root = BTRFS_DATA_REGION_START + 0x100000ULL;
+                stampTestSuperblockCrc(spoofSb);
+                TEST_ASSERT(dev->write(BTRFS_SUPER_INFO_OFFSET, &spoofSb, sizeof(spoofSb)), "Spoof primary SB root failed");
+            }
+
+            // Cold failover mount MUST succeed cleanly via backup SB and serve exact anchor.bin bytes!
+            BtrfsFileSystem fbFs(dev);
+            TEST_ASSERT(fbFs.mount(), "Failover mount from backup SB failed");
+            std::vector<uint8_t> rd;
+            size_t br = 0;
+            TEST_ASSERT(fbFs.readFile("/anchor.bin", 0, anchor.size() + 64, rd, br) && rd == anchor,
+                        "Failover mount read mismatch");
+
+            // Repair MUST heal Primary SB (0x10000) from backup SB!
+            BtrfsFileSystem repFs(dev);
+            BtrfsScrubReport rep{};
+            TEST_ASSERT(repFs.repair(rep) && rep.tornWritesFixed == 1 && rep.superblockValid && rep.treeRootsValid,
+                        "repair() failed to heal corrupted primary SB");
+
+            // Post-repair cold mount + scrub MUST be 100% clean
+            BtrfsFileSystem verifyFs(dev);
+            TEST_ASSERT(verifyFs.mount(), "Post-repair cold mount failed");
+            BtrfsScrubReport clean{};
+            TEST_ASSERT(verifyFs.scrub(clean) && clean.checksumErrors == 0 && clean.superblockValid && clean.treeRootsValid,
+                        "Post-repair scrub must report 0 errors");
+            TEST_ASSERT(verifyFs.readFile("/anchor.bin", 0, anchor.size() + 64, rd, br) && rd == anchor,
+                        "Post-repair anchor.bin read mismatch");
+        }
+    }
+
+    std::cout << "    [PASS] Wave-10 240+ deterministic Chunk Tree / Superblock / B-tree fuzz inputs & Primary SB failover/repair verified\n";
+    return true;
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << "TitanBtrfs Clean-Room Verification Suite                \n";
@@ -990,6 +1606,8 @@ int main() {
     if (!Test_Cold_Remount_Persistence()) return 1;
     if (!Test_Real_OnDisk_CRC32C_BitRot_Detection()) return 1;
     if (!Test_Backup_Superblock_Recovery_65MiB()) return 1;
+    if (!Test_Wave10_CoW_BTree_Stress_And_Extent_Reclamation()) return 1;
+    if (!Test_Wave10_Malformed_ChunkTree_Superblock_Fuzz_And_Failover()) return 1;
 
     std::cout << "========================================================\n";
     std::cout << "[+] All TitanBtrfs unit tests passed successfully (100% Green)\n";
